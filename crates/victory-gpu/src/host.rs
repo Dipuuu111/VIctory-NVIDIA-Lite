@@ -711,10 +711,15 @@ pub(crate) fn retire_resources(resources: impl ExactSizeIterator<Item = ID3D12Re
 /// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
 fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
-    *LAG.get_or_init(|| {
+    let base = *LAG.get_or_init(|| {
         let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
         std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-    })
+    });
+    if crate::residency::shared_vram_critical() {
+        base.min(2)
+    } else {
+        base
+    }
 }
 
 /// Background reaper thread that releases finished D3D12 allocations off the
@@ -1059,11 +1064,15 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
                 vram_budget_mib = vram.map(|[budget, ..]| budget >> 20),
                 shared_vram_used_mib = vram.map(|[_, _, _, shared_used]| shared_used >> 20),
                 shared_vram_budget_mib = vram.map(|[_, _, shared_budget, _]| shared_budget >> 20),
+                shadow_live_mib = crate::shadow::live_bytes() >> 20,
                 shadow_span_mib = crate::shadow::live_span_bytes() >> 20,
+                upload_alive_mib = (ALIVE[2].load(Ordering::Relaxed) + ALIVE[6].load(Ordering::Relaxed)) >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = ALIVE[4].load(Ordering::Relaxed) >> 20,
                 game_gpu_tex_mib = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
+                lists_alive = ALIVE[0].load(Ordering::Relaxed),
                 preludes_alive = PRELUDES_ALIVE.load(Ordering::Relaxed),
+                retired_queued = RETIRED.try_lock().map(|q| q.len()).unwrap_or(0),
                 allocator_trims_list = ALLOCATOR_TRIMS[0].load(Ordering::Relaxed),
                 allocator_trims_prelude = ALLOCATOR_TRIMS[1].load(Ordering::Relaxed),
                 "host GPU failure memory snapshot"
@@ -1709,8 +1718,10 @@ fn allocator_refresh(
     let Some(secs) = allocator_trim() else {
         return false;
     };
-    let effective_secs = if crate::residency::critical_commit() {
-        secs.min(10)
+    let effective_secs = if crate::residency::critical_commit() || crate::residency::shared_vram_critical() {
+        secs.min(6)
+    } else if crate::residency::shared_vram_pressured() {
+        secs.min(12)
     } else {
         secs
     };
