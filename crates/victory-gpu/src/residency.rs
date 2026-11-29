@@ -135,22 +135,51 @@ fn next_pressure(was: bool, physical: u64, total_physical: u64, commit: u64, tot
 /// without invalidating any GPU virtual addresses. Rate-limited to once / 5 s.
 pub(crate) fn trim_working_set_if_low_phys() {
     static NEXT_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+    static NEXT_EMERG_MS: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::coarse_ms();
-    let next = NEXT_TRIM_MS.load(Ordering::Relaxed);
-    if now < next {
-        return;
-    }
     let Some(status) = memory_status() else { return };
+    if status.ullAvailPageFile < 4 * GIB {
+        return;
+    }
+    let emerg_phys = (status.ullTotalPhys * 6 / 100).clamp(768 * MIB, 1536 * MIB);
     let low_phys = (status.ullTotalPhys * 10 / 100).clamp(1024 * MIB, 2560 * MIB);
-    if status.ullAvailPhys >= low_phys || status.ullAvailPageFile < 4 * GIB {
-        return;
+    let emergency = status.ullAvailPhys < emerg_phys;
+    if !emergency {
+        if status.ullAvailPhys >= low_phys {
+            return;
+        }
+        let next = NEXT_TRIM_MS.load(Ordering::Relaxed);
+        if now < next
+            || NEXT_TRIM_MS
+                .compare_exchange(next, now.saturating_add(15_000), Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+    } else {
+        let next = NEXT_EMERG_MS.load(Ordering::Relaxed);
+        if now < next
+            || NEXT_EMERG_MS
+                .compare_exchange(next, now.saturating_add(2_000), Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        NEXT_TRIM_MS.store(now.saturating_add(15_000), Ordering::Relaxed);
     }
-    if NEXT_TRIM_MS
-        .compare_exchange(next, now.saturating_add(15_000), Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
+    trim_working_set_now(status);
+}
+
+/// Immediate working-set trim on `E_OUTOFMEMORY` before retrying a pinned WDDM allocation.
+pub(crate) fn trim_working_set_emergency() {
+    if let Some(status) = memory_status()
+        && status.ullAvailPageFile >= 2 * GIB
     {
-        return;
+        trim_working_set_now(status);
     }
+}
+
+fn trim_working_set_now(before: MEMORYSTATUSEX) {
     use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: trims only the current process's CPU working set (non-destructive;
@@ -158,7 +187,7 @@ pub(crate) fn trim_working_set_if_low_phys() {
     let ok = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } != 0;
     if ok && let Some(after) = memory_status() {
         tracing::info!(
-            before_avail_phys_mib = status.ullAvailPhys >> 20,
+            before_avail_phys_mib = before.ullAvailPhys >> 20,
             after_avail_phys_mib = after.ullAvailPhys >> 20,
             avail_commit_mib = after.ullAvailPageFile >> 20,
             "trimmed process working set to preserve physical RAM for WDDM"

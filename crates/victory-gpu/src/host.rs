@@ -9958,23 +9958,34 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    not_resident(),
-                    &desc,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+        let try_make = |buffer: &mut Option<ID3D12Resource>, data: &mut *mut std::ffi::c_void| {
+            *buffer = None;
+            *data = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of an upload buffer.
+            unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &heap,
+                        not_resident(),
+                        &desc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                        buffer,
+                    )
+                    .and_then(|()| {
+                        let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                        resident(&self.device, b)?;
+                        b.Map(0, None, Some(data))
+                    })
+            }
         };
+        let mut made = try_make(&mut buffer, &mut data);
+        if let Err(ref e) = made
+            && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+        {
+            self.emergency_reclaim_non_local();
+            made = try_make(&mut buffer, &mut data);
+        }
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
@@ -11124,24 +11135,35 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    not_resident(),
-                    &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+        let try_make = |buffer: &mut Option<ID3D12Resource>, data: &mut *mut std::ffi::c_void| {
+            *buffer = None;
+            *data = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of a CPU-visible buffer.
+            unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &heap,
+                        not_resident(),
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        buffer,
+                    )
+                    .and_then(|()| {
+                        let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                        resident(&self.device, b)?;
+                        mapped(&self.device)?;
+                        b.Map(0, None, Some(data))
+                    })
+            }
         };
+        let mut made = try_make(&mut buffer, &mut data);
+        if let Err(ref e) = made
+            && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+        {
+            self.emergency_reclaim_non_local();
+            made = try_make(&mut buffer, &mut data);
+        }
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
@@ -11151,10 +11173,20 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }
         }
+    }
+
+    /// Lock-safe emergency reclaim on `E_OUTOFMEMORY` before retrying a pinned
+    /// WDDM shared/upload allocation.
+    fn emergency_reclaim_non_local(&self) {
+        trim_spare_chunks();
+        trim_preludes();
+        crate::pool::room(self.video_memory());
+        crate::residency::trim_working_set_emergency();
     }
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU
