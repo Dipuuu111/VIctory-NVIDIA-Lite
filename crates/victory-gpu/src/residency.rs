@@ -141,12 +141,12 @@ pub(crate) fn trim_working_set_if_low_phys() {
         return;
     }
     let Some(status) = memory_status() else { return };
-    let low_phys = (status.ullTotalPhys * 15 / 100).clamp(1536 * MIB, 4 * GIB);
+    let low_phys = (status.ullTotalPhys * 10 / 100).clamp(1024 * MIB, 2560 * MIB);
     if status.ullAvailPhys >= low_phys || status.ullAvailPageFile < 4 * GIB {
         return;
     }
     if NEXT_TRIM_MS
-        .compare_exchange(next, now.saturating_add(5_000), Ordering::Relaxed, Ordering::Relaxed)
+        .compare_exchange(next, now.saturating_add(15_000), Ordering::Relaxed, Ordering::Relaxed)
         .is_err()
     {
         return;
