@@ -157,7 +157,9 @@ Place `victory.exe` alongside your own dump's `game_scarlett_master.exe` (or pas
 ## Credits & Acknowledgements
 
 This fork builds directly on the hard work of the community:
-- **VIctory** and **XCL** — the core Xbox compatibility layer and original project.
+- **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)** — the core open-source Xbox Series compatibility layer.
 - **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** — the upstream NVIDIA fork this repository is based on.
+- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** — upstream inspiration and fixes including `VICTORY_SECTION_MB` physical-page section splitting and ongoing GPU/runtime optimizations.
 - **[XaviFortes/VIctory-RDNA](https://github.com/XaviFortes/VIctory-RDNA)** — inspiration for `BufferSweep` cached spans, `DynamicBits`, parallel `texback::land_many`, and `Journal::order_ahead`.
+- **[CLHelper](https://github.com/CLHelper)** — PR contributions for `VICTORY_AMBIENT_LEAN` (#6), `VICTORY_SECTION_MB` (#7), and WDDM `NON_LOCAL` / working-set profiling data.
 - **Dark-Victory** and other community contributors — low-RAM/VRAM tuning concepts.
