@@ -1645,7 +1645,7 @@ fn wide_threads() -> usize {
         std::env::var("VICTORY_WIDE_THREADS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 8))
             .clamp(1, 16)
     })
 }

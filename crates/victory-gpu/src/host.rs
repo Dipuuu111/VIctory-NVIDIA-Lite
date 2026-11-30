@@ -9641,11 +9641,16 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // A number to a free thread, not a job to each copy.
+                // Chunk small batches to cut atomic work-stealing contention while
+                // keeping load balanced across wide workers.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    Self::update(shadow, *from, *to);
+                let chunk = if refreshes.len() >= 16 { 4 } else { 1 };
+                crate::shadow::wide_each(refreshes.len().div_ceil(chunk), move |c| {
+                    let start = c * chunk;
+                    let end = (start + chunk).min(refreshes.len());
+                    for (shadow, from, to) in &refreshes[start..end] {
+                        Self::update(shadow, *from, *to);
+                    }
                 });
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
