@@ -732,12 +732,15 @@ fn heap_spread() -> bool {
 struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
 
 /// Descriptor-derived references belong to the heap that produced them.
+/// Uses `Weak<Shadow>` (like `picked::Shown`) so cached sweep ranges and
+/// per-part spans never pin idle `LOOSE` shadow windows in WDDM `NON_LOCAL`
+/// shared GPU memory after a scene or loading-screen transition.
 pub(crate) struct BufferSweep {
     passes: u64,
-    ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    ranges: HeapRanges<std::sync::Weak<crate::shadow::Shadow>>,
     /// Per-part (`slot % HEAP_ROUND`) reduced shadow spans and view counts so
     /// each pass only rescans the touched part(s) instead of all 83,000+ slots.
-    part_spans: [crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>; HEAP_ROUND as usize],
+    part_spans: [crate::host::ByCopy<(std::sync::Weak<crate::shadow::Shadow>, u64, u64)>; HEAP_ROUND as usize],
     part_views: [u32; HEAP_ROUND as usize],
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
@@ -1278,11 +1281,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let _ = found[n].set(looked);
     });
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
-        let range = shows.map(|(range, written)| {
+        let range = shows.map(|((shadow, from, to), written)| {
             if written {
-                unordered.push(range.clone());
+                unordered.push((shadow.clone(), from, to));
             }
-            range
+            (std::sync::Arc::downgrade(&shadow), from, to)
         });
         ranges.set(index, range);
         dirty_parts |= 1u16 << (index as usize % HEAP_ROUND as usize);
@@ -1300,10 +1303,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             ps.clear();
             let mut pv = 0u32;
             for entry in ranges.0.iter().skip(part).step_by(stride).flatten() {
-                let (shadow, from, to) = entry;
+                let (weak, from, to) = entry;
+                let Some(shadow) = weak.upgrade() else { continue };
                 pv += 1;
-                let key = std::sync::Arc::as_ptr(shadow) as usize;
-                let span = ps.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
+                let key = std::sync::Arc::as_ptr(&shadow) as usize;
+                let span = ps.entry(key).or_insert_with(|| (weak.clone(), *from, *to));
                 span.1 = span.1.min(*from);
                 span.2 = span.2.max(*to);
             }
@@ -1314,8 +1318,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
     let views: u32 = part_views.iter().copied().sum();
     for ps in part_spans.iter() {
-        for (&key, (shadow, from, to)) in ps {
-            let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
+        for (&key, (weak, from, to)) in ps {
+            let Some(shadow) = weak.upgrade() else { continue };
+            let span = spans.entry(key).or_insert_with(|| (shadow, *from, *to));
             span.1 = span.1.min(*from);
             span.2 = span.2.max(*to);
         }
