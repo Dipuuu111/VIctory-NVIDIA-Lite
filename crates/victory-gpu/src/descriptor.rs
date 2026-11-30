@@ -1540,6 +1540,27 @@ pub(crate) fn evictable_slots(
     frame: u64,
     cutoff: u64,
 ) -> (std::collections::HashMap<usize, Vec<(usize, u32)>>, u64, u64) {
+    evictable_slots_with(raws, frame, cutoff, false)
+}
+
+#[cfg(windows)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn evictable_buffer_slots(
+    raws: &std::collections::HashMap<usize, usize>,
+    frame: u64,
+    cutoff: u64,
+) -> (std::collections::HashMap<usize, Vec<(usize, u32)>>, u64, u64) {
+    evictable_slots_with(raws, frame, cutoff, true)
+}
+
+#[cfg(windows)]
+#[allow(clippy::type_complexity)]
+fn evictable_slots_with(
+    raws: &std::collections::HashMap<usize, usize>,
+    frame: u64,
+    cutoff: u64,
+    any_tabled: bool,
+) -> (std::collections::HashMap<usize, Vec<(usize, u32)>>, u64, u64) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
     let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32)>> =
         std::collections::HashMap::new();
@@ -1553,7 +1574,12 @@ pub(crate) fn evictable_slots(
             let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
                 continue;
             };
-            for (index, raw, ok, lately) in host.slots_showing(&set, frame, cutoff) {
+            let found = if any_tabled {
+                host.buffer_slots_showing(&set, frame, cutoff)
+            } else {
+                host.slots_showing(&set, frame, cutoff)
+            };
+            for (index, raw, ok, lately) in found {
                 if lately {
                     seen.insert(raw);
                 }

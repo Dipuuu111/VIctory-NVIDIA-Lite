@@ -1077,6 +1077,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
             let mem_ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
             let vram = host.video_memory();
+            let (loose_b, loose_n, loose_list_b, loose_slot_b, buf_b) = crate::shadow::live_breakdown();
             tracing::error!(
                 avail_phys_mib = mem_ok.then_some(m.ullAvailPhys >> 20),
                 avail_commit_mib = mem_ok.then_some(m.ullAvailPageFile >> 20),
@@ -1086,6 +1087,11 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
                 shared_vram_used_mib = vram.map(|[_, _, _, shared_used]| shared_used >> 20),
                 shared_vram_budget_mib = vram.map(|[_, _, shared_budget, _]| shared_budget >> 20),
                 shadow_live_mib = crate::shadow::live_bytes() >> 20,
+                shadow_loose_mib = loose_b >> 20,
+                shadow_loose_count = loose_n,
+                shadow_loose_list_mib = loose_list_b >> 20,
+                shadow_loose_slot_mib = loose_slot_b >> 20,
+                shadow_buffers_mib = buf_b >> 20,
                 shadow_span_mib = crate::shadow::live_span_bytes() >> 20,
                 upload_alive_mib = (ALIVE[2].load(Ordering::Relaxed) + ALIVE[6].load(Ordering::Relaxed)) >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,

@@ -2903,6 +2903,42 @@ pub(crate) fn live_bytes() -> u64 {
     LIVE[1].load(Ordering::Relaxed)
 }
 
+/// Breakdown of live `Shadow` bytes (in bytes):
+/// `(loose_total, loose_count, loose_pinned_list, loose_pinned_slot, buffers_total)`.
+/// Any remainder `live_bytes() - loose_total - buffers_total` is held only by
+/// in-flight lists or the `RETIRED` queue.
+pub(crate) fn live_breakdown() -> (u64, u64, u64, u64, u64) {
+    let (mut loose_total, mut loose_count, mut pinned_list, mut pinned_slot) = (0u64, 0u64, 0u64, 0u64);
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let mut counts: std::collections::HashMap<usize, (usize, &Arc<Shadow>)> =
+            std::collections::HashMap::new();
+        for s in map.values() {
+            let ptr = Arc::as_ptr(s) as usize;
+            counts.entry(ptr).and_modify(|(c, _)| *c += 1).or_insert((1, s));
+        }
+        for (_, (key_count, s)) in counts {
+            if s.place.is_some() {
+                continue;
+            }
+            loose_total += s.len;
+            loose_count += 1;
+            if Arc::strong_count(s) > key_count {
+                pinned_list += s.len;
+            } else if crate::host::references(&s.buffer) > 1 {
+                pinned_slot += s.len;
+            }
+        }
+    }
+    let buffers_total: u64 = buffers_read()
+        .values()
+        .filter_map(|e| e.shadow.as_ref())
+        .filter(|s| s.place.is_none())
+        .map(|s| s.len)
+        .sum();
+    (loose_total, loose_count, pinned_list, pinned_slot, buffers_total)
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
@@ -3372,7 +3408,7 @@ fn slot_evict_windows(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     if raws.is_empty() {
         return;
     }
-    let (slots, kept, blocked) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
+    let (slots, kept, blocked) = crate::descriptor::evictable_buffer_slots(&raws, frame, cutoff);
     let mut candidates: Vec<(usize, u64, u64)> = by_ptr
         .iter()
         .filter(|(ptr, _)| slots.contains_key(ptr))
@@ -3422,6 +3458,7 @@ fn slot_evict_windows(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
             .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
+        let (loose_b, loose_n, loose_list_b, loose_slot_b, buf_b) = live_breakdown();
         tracing::info!(
             evicted_windows,
             evicted_mib = evicted_bytes >> 20,
@@ -3429,6 +3466,12 @@ fn slot_evict_windows(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
             candidates = raws.len(),
             active_kept = kept,
             blocked_slots = blocked,
+            shadow_live_mib = live_bytes() >> 20,
+            shadow_loose_mib = loose_b >> 20,
+            shadow_loose_count = loose_n,
+            shadow_loose_list_mib = loose_list_b >> 20,
+            shadow_loose_slot_mib = loose_slot_b >> 20,
+            shadow_buffers_mib = buf_b >> 20,
             shared_vram_used_mib = shared_used >> 20,
             shared_vram_budget_mib = shared_budget >> 20,
             "WDDM shared-memory shadow window slot eviction"
