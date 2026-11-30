@@ -3271,21 +3271,22 @@ impl HostHeap {
         frame: u64,
         cutoff: u64,
     ) -> Vec<(u32, usize, bool, bool)> {
-        self.slots_showing_with(raws, frame, cutoff, false)
+        self.slots_showing_with(raws, frame, cutoff, false, None)
     }
 
     /// As [`HostHeap::slots_showing`], for `Shadow` (`L0` window) buffers:
     /// any static slot that was ever read through a draw's descriptor table
-    /// (`tabled_stamp != 0`) is safe to reset, even if more than
-    /// `TABLED_FRAMES` (240 frames, <0.3s on loading screens) have passed,
-    /// because [`HostHeap::mirror_after`] remakes it on the next draw.
+    /// (`tabled_stamp != 0`) is safe to reset, and any static slot pointing at
+    /// a `LOOSE` window whose backing title memory is completely unmapped
+    /// (`unmapped_raws`) is also safe to reset.
     pub(crate) fn buffer_slots_showing(
         &self,
         raws: &std::collections::HashSet<usize>,
+        unmapped_raws: &std::collections::HashSet<usize>,
         frame: u64,
         cutoff: u64,
     ) -> Vec<(u32, usize, bool, bool)> {
-        self.slots_showing_with(raws, frame, cutoff, true)
+        self.slots_showing_with(raws, frame, cutoff, true, Some(unmapped_raws))
     }
 
     fn slots_showing_with(
@@ -3294,6 +3295,7 @@ impl HostHeap {
         frame: u64,
         cutoff: u64,
         any_tabled: bool,
+        unmapped_raws: Option<&std::collections::HashSet<usize>>,
     ) -> Vec<(u32, usize, bool, bool)> {
         let mut out: Vec<(u32, usize, bool, bool)> = self
             .kept
@@ -3307,8 +3309,9 @@ impl HostHeap {
                 };
                 raws.contains(&raw).then(|| {
                     let i = i as u32;
+                    let unmapped = unmapped_raws.is_some_and(|u| u.contains(&raw));
                     let tabled_ok = if any_tabled {
-                        (self.tabled_stamp(i) & !TABLED_READ) != 0
+                        unmapped || (self.tabled_stamp(i) & !TABLED_READ) != 0
                     } else {
                         self.tabled_lately(i, frame)
                     };

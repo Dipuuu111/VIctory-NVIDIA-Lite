@@ -2904,11 +2904,12 @@ pub(crate) fn live_bytes() -> u64 {
 }
 
 /// Breakdown of live `Shadow` bytes (in bytes):
-/// `(loose_total, loose_count, loose_pinned_list, loose_pinned_slot, buffers_total)`.
+/// `(loose_total, loose_count, loose_pinned_list, loose_pinned_slot, loose_unmapped, buffers_total)`.
 /// Any remainder `live_bytes() - loose_total - buffers_total` is held only by
 /// in-flight lists or the `RETIRED` queue.
-pub(crate) fn live_breakdown() -> (u64, u64, u64, u64, u64) {
-    let (mut loose_total, mut loose_count, mut pinned_list, mut pinned_slot) = (0u64, 0u64, 0u64, 0u64);
+pub(crate) fn live_breakdown() -> (u64, u64, u64, u64, u64, u64) {
+    let (mut loose_total, mut loose_count, mut pinned_list, mut pinned_slot, mut loose_unmapped) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
     {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         let mut counts: std::collections::HashMap<usize, (usize, &Arc<Shadow>)> =
@@ -2923,6 +2924,9 @@ pub(crate) fn live_breakdown() -> (u64, u64, u64, u64, u64) {
             }
             loose_total += s.len;
             loose_count += 1;
+            if crate::texture::mapped_bytes(s.start as *const u8, s.len as usize) == 0 {
+                loose_unmapped += s.len;
+            }
             if Arc::strong_count(s) > key_count {
                 pinned_list += s.len;
             } else if crate::host::references(&s.buffer) > 1 {
@@ -2936,7 +2940,7 @@ pub(crate) fn live_breakdown() -> (u64, u64, u64, u64, u64) {
         .filter(|s| s.place.is_none())
         .map(|s| s.len)
         .sum();
-    (loose_total, loose_count, pinned_list, pinned_slot, buffers_total)
+    (loose_total, loose_count, pinned_list, pinned_slot, loose_unmapped, buffers_total)
 }
 
 impl Drop for Shadow {
@@ -3375,6 +3379,7 @@ fn slot_evict_windows(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     let mut by_ptr: std::collections::HashMap<usize, (u64, u64, Vec<(u64, u64)>)> =
         std::collections::HashMap::new();
     let mut raws: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut unmapped_raws: std::collections::HashSet<usize> = std::collections::HashSet::new();
     {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
@@ -3401,6 +3406,9 @@ fn slot_evict_windows(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
                 continue;
             }
             let raw = windows::core::Interface::as_raw(&s.buffer) as usize;
+            if crate::texture::mapped_bytes(s.start as *const u8, s.len as usize) == 0 {
+                unmapped_raws.insert(raw);
+            }
             raws.insert(raw, ptr);
             by_ptr.insert(ptr, (stamp & 0xffff_ffff, s.len, keys));
         }
@@ -3408,7 +3416,7 @@ fn slot_evict_windows(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     if raws.is_empty() {
         return;
     }
-    let (slots, kept, blocked) = crate::descriptor::evictable_buffer_slots(&raws, frame, cutoff);
+    let (slots, kept, blocked) = crate::descriptor::evictable_buffer_slots(&raws, &unmapped_raws, frame, cutoff);
     let mut candidates: Vec<(usize, u64, u64)> = by_ptr
         .iter()
         .filter(|(ptr, _)| slots.contains_key(ptr))
@@ -3458,12 +3466,13 @@ fn slot_evict_windows(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
             .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        let (loose_b, loose_n, loose_list_b, loose_slot_b, buf_b) = live_breakdown();
+        let (loose_b, loose_n, loose_list_b, loose_slot_b, loose_unmapped_b, buf_b) = live_breakdown();
         tracing::info!(
             evicted_windows,
             evicted_mib = evicted_bytes >> 20,
             slots_reset,
             candidates = raws.len(),
+            unmapped_candidates = unmapped_raws.len(),
             active_kept = kept,
             blocked_slots = blocked,
             shadow_live_mib = live_bytes() >> 20,
@@ -3471,6 +3480,7 @@ fn slot_evict_windows(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
             shadow_loose_count = loose_n,
             shadow_loose_list_mib = loose_list_b >> 20,
             shadow_loose_slot_mib = loose_slot_b >> 20,
+            shadow_loose_unmapped_mib = loose_unmapped_b >> 20,
             shadow_buffers_mib = buf_b >> 20,
             shared_vram_used_mib = shared_used >> 20,
             shared_vram_budget_mib = shared_budget >> 20,

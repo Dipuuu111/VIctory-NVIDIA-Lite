@@ -1540,26 +1540,27 @@ pub(crate) fn evictable_slots(
     frame: u64,
     cutoff: u64,
 ) -> (std::collections::HashMap<usize, Vec<(usize, u32)>>, u64, u64) {
-    evictable_slots_with(raws, frame, cutoff, false)
+    evictable_slots_with(raws, None, frame, cutoff)
 }
 
 #[cfg(windows)]
 #[allow(clippy::type_complexity)]
 pub(crate) fn evictable_buffer_slots(
     raws: &std::collections::HashMap<usize, usize>,
+    unmapped_raws: &std::collections::HashSet<usize>,
     frame: u64,
     cutoff: u64,
 ) -> (std::collections::HashMap<usize, Vec<(usize, u32)>>, u64, u64) {
-    evictable_slots_with(raws, frame, cutoff, true)
+    evictable_slots_with(raws, Some(unmapped_raws), frame, cutoff)
 }
 
 #[cfg(windows)]
 #[allow(clippy::type_complexity)]
 fn evictable_slots_with(
     raws: &std::collections::HashMap<usize, usize>,
+    unmapped_raws: Option<&std::collections::HashSet<usize>>,
     frame: u64,
     cutoff: u64,
-    any_tabled: bool,
 ) -> (std::collections::HashMap<usize, Vec<(usize, u32)>>, u64, u64) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
     let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32)>> =
@@ -1574,8 +1575,8 @@ fn evictable_slots_with(
             let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
                 continue;
             };
-            let found = if any_tabled {
-                host.buffer_slots_showing(&set, frame, cutoff)
+            let found = if let Some(unmapped) = unmapped_raws {
+                host.buffer_slots_showing(&set, unmapped, frame, cutoff)
             } else {
                 host.slots_showing(&set, frame, cutoff)
             };
