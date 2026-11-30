@@ -1608,6 +1608,30 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
     n
 }
 
+/// Resets tabled buffer slots (`evictable_slots`) back to null so an idle
+/// `Shadow` (`L0` window) buffer can be reclaimed under WDDM `NON_LOCAL`
+/// shared GPU memory pressure. The next draw using that table remakes the
+/// slot and shadow window on demand (`HostHeap::mirror_after`).
+#[cfg(windows)]
+pub(crate) fn evict_buffer_slots(slots: &[(usize, u32)]) -> u64 {
+    let mut n = 0;
+    for &(at, index) in slots {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        if !heaps.iter().any(|&(_, _, h)| h == at) {
+            continue;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        let Some(Some(host)) = heap.host.get() else {
+            continue;
+        };
+        if host.buffer_slot_evicted(index) {
+            n += 1;
+        }
+    }
+    n
+}
+
 fn record(handle: u64, view: View) {
     if handle == 0 {
         return;

@@ -3251,8 +3251,9 @@ pub(crate) fn window_use() -> [u64; 8] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
-pub(crate) fn let_go_idle() {
+pub(crate) fn let_go_idle(video: Option<[u64; 4]>) {
     const IDLE_FRAMES: u64 = 4;
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3260,7 +3261,6 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -3284,6 +3284,155 @@ pub(crate) fn let_go_idle() {
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
         crate::host::retire(shadow);
+    }
+    #[cfg(windows)]
+    slot_evict_windows(video, idle_ms, IDLE_FRAMES);
+}
+
+/// Target bytes to reclaim from idle `LOOSE` shadow windows during one sweep
+/// under WDDM `NON_LOCAL` shared GPU memory pressure (aims to bring shared
+/// usage down toward 68% of `shared_budget`, capped at 256 MiB per sweep).
+fn shared_window_evict_bytes(shared_budget: u64, shared_used: u64) -> u64 {
+    const MAX_SWEEP_BYTES: u64 = 256 * 1024 * 1024;
+    if shared_budget == 0 {
+        return 0;
+    }
+    let target = (u128::from(shared_budget) * 68 / 100) as u64;
+    shared_used.saturating_sub(target).min(MAX_SWEEP_BYTES)
+}
+
+#[cfg(windows)]
+fn slot_evict_windows(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+    static RING: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
+    let now_ms = crate::host::now_ms();
+    let frame = crate::frame::current();
+    let cutoff = {
+        let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.back().is_none_or(|&(_, ms)| now_ms >= ms + 1000) {
+            ring.push_back((frame, now_ms));
+        }
+        while ring.len() > 120 {
+            ring.pop_front();
+        }
+        let target = now_ms.saturating_sub(idle_ms);
+        ring.iter()
+            .rev()
+            .find(|&&(_, ms)| ms <= target)
+            .map(|&(f, _)| f)
+    };
+    if !crate::residency::shared_vram_pressured() {
+        return;
+    }
+    let Some([_, _, shared_budget, shared_used]) = video else {
+        return;
+    };
+    let need = shared_window_evict_bytes(shared_budget, shared_used);
+    let Some(cutoff) = cutoff else {
+        return;
+    };
+    if need == 0 {
+        return;
+    }
+    // Group idle LOOSE windows by Arc pointer without holding LOOSE.write()
+    // across the descriptor heap scan.
+    let mut by_ptr: std::collections::HashMap<usize, (u64, u64, Vec<(u64, u64)>)> =
+        std::collections::HashMap::new();
+    let mut raws: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if map.is_empty() {
+            return;
+        }
+        let mut key_counts: std::collections::HashMap<usize, Vec<(u64, u64)>> =
+            std::collections::HashMap::new();
+        for (&key, s) in map.iter() {
+            key_counts.entry(Arc::as_ptr(s) as usize).or_default().push(key);
+        }
+        for (ptr, keys) in key_counts {
+            let Some(s) = map.get(&keys[0]) else { continue };
+            if s.place.is_some() {
+                continue;
+            }
+            if Arc::strong_count(s) != keys.len() {
+                continue;
+            }
+            let stamp = s.used.load(Ordering::Relaxed);
+            if stamp == 0 || !crate::host::long_ago(stamp, idle_ms, frames) {
+                continue;
+            }
+            if crate::host::references(&s.buffer) <= 1 {
+                continue;
+            }
+            let raw = windows::core::Interface::as_raw(&s.buffer) as usize;
+            raws.insert(raw, ptr);
+            by_ptr.insert(ptr, (stamp & 0xffff_ffff, s.len, keys));
+        }
+    }
+    if raws.is_empty() {
+        return;
+    }
+    let (slots, kept, blocked) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
+    let mut candidates: Vec<(usize, u64, u64)> = by_ptr
+        .iter()
+        .filter(|(ptr, _)| slots.contains_key(ptr))
+        .map(|(&ptr, &(stamp, len, _))| (ptr, stamp, len))
+        .collect();
+    candidates.sort_by_key(|&(_, stamp, _)| stamp);
+
+    let (mut evicted_windows, mut evicted_bytes, mut slots_reset) = (0u64, 0u64, 0u64);
+    for (ptr, _, _) in candidates {
+        if evicted_bytes >= need {
+            break;
+        }
+        let Some((_, _, keys)) = by_ptr.get(&ptr) else { continue };
+        slots_reset += crate::descriptor::evict_buffer_slots(&slots[&ptr]);
+        let gone: Option<Arc<Shadow>> = {
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            let still_idle = map.get(&keys[0]).is_some_and(|s| {
+                Arc::as_ptr(s) as usize == ptr
+                    && Arc::strong_count(s) == keys.len()
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, frames)
+            });
+            if still_idle {
+                let mut taken = None;
+                for key in keys {
+                    if let Some(s) = map.remove(key) {
+                        taken = Some(s);
+                    }
+                }
+                taken
+            } else {
+                None
+            }
+        };
+        if let Some(shadow) = gone {
+            let len = shadow.len;
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(len, Ordering::Relaxed);
+            crate::host::retire(shadow);
+            evicted_windows += 1;
+            evicted_bytes += len;
+        }
+    }
+    static LAST_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let last = LAST_LOG.load(Ordering::Relaxed);
+    if now_ms >= last + 5_000
+        && LAST_LOG
+            .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::info!(
+            evicted_windows,
+            evicted_mib = evicted_bytes >> 20,
+            slots_reset,
+            candidates = raws.len(),
+            active_kept = kept,
+            blocked_slots = blocked,
+            shared_vram_used_mib = shared_used >> 20,
+            shared_vram_budget_mib = shared_budget >> 20,
+            "WDDM shared-memory shadow window slot eviction"
+        );
     }
 }
 
@@ -6186,6 +6335,19 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+
+    #[test]
+    fn shared_window_evict_bytes_scales_with_budget_and_caps_per_sweep() {
+        use super::shared_window_evict_bytes;
+        let mib = 1024 * 1024;
+        assert_eq!(shared_window_evict_bytes(0, 5000 * mib), 0);
+        // Below 68% target: nothing evicted.
+        assert_eq!(shared_window_evict_bytes(7000 * mib, 4700 * mib), 0);
+        // Slightly above 68% (4760 MiB): reclaims exact excess (40 MiB).
+        assert_eq!(shared_window_evict_bytes(7000 * mib, 4800 * mib), 40 * mib);
+        // Far above 68%: capped at 256 MiB per sweep to avoid stalls.
+        assert_eq!(shared_window_evict_bytes(7000 * mib, 6500 * mib), 256 * mib);
     }
 }
 

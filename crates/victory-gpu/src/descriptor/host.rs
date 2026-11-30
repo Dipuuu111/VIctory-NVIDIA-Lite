@@ -3337,6 +3337,19 @@ impl HostHeap {
         true
     }
 
+    /// Title slot `index` goes back to null at once, its host buffer copy
+    /// about to be let go under WDDM `NON_LOCAL` shared GPU memory pressure.
+    /// Safe only for tabled slots (`slots_showing` `ok == true`), which
+    /// [`HostHeap::mirror_after`] remakes on demand if a draw uses the table again.
+    pub(crate) fn buffer_slot_evicted(&self, index: u32) -> bool {
+        let _made = self.made.lock(index);
+        if self.made.get(index).is_none_or(|key| key == 0) {
+            return false;
+        }
+        self.unmake(index);
+        true
+    }
+
     /// The memory of the texture title slot `index` views is there (again):
     /// see [`HostHeap::texture_slot_gone`].
     pub(crate) fn texture_slot_here(&self, index: u32) {

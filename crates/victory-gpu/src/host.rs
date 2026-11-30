@@ -653,7 +653,7 @@ fn sweep() {
     }
     crate::pool::room(video_memory);
     crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
+    crate::shadow::let_go_idle(video_memory);
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
 }
@@ -747,18 +747,36 @@ fn reaper_tx() -> &'static std::sync::mpsc::SyncSender<Vec<(u64, Retired)>> {
     })
 }
 
-/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
+/// Drops what waited for submissions up to `finished` ([`bury_lag`]).
+/// Scans past non-monotonic `STARTED + queued` entries so a burst retirement
+/// never head-of-line blocks already-finished D3D12 objects behind it.
+fn drain_ready_retired<T>(retired: &mut std::collections::VecDeque<(u64, T)>, finished: u64) -> Vec<(u64, T)> {
+    let mut done = Vec::new();
+    let mut i = 0;
+    while i < retired.len() {
+        if retired[i].0 <= finished {
+            if let Some(item) = retired.swap_remove_back(i) {
+                done.push(item);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    done
+}
+
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
+        if retired.is_empty() {
             return;
         }
-        retired.drain(..n).collect()
+        let done = drain_ready_retired(&mut retired, finished);
+        if done.is_empty() {
+            return;
+        }
+        done
     };
     if async_bury() {
         if let Err(std::sync::mpsc::TrySendError::Full(batch))
@@ -1722,9 +1740,7 @@ fn allocator_refresh(
         return false;
     };
     let effective_secs = if crate::residency::critical_commit() || crate::residency::shared_vram_critical() {
-        secs.min(6)
-    } else if crate::residency::shared_vram_pressured() {
-        secs.min(12)
+        secs.min(20)
     } else {
         secs
     };
@@ -12452,6 +12468,22 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn drain_ready_retired_does_not_head_of_line_block() {
+        let mut q = std::collections::VecDeque::from([
+            (150u64, "future_burst"),
+            (100, "ready_a"),
+            (120, "ready_b"),
+            (160, "future_b"),
+            (110, "ready_c"),
+        ]);
+        let drained = super::drain_ready_retired(&mut q, 120);
+        assert_eq!(drained.len(), 3);
+        assert!(drained.iter().all(|(at, _)| *at <= 120));
+        assert_eq!(q.len(), 2);
+        assert!(q.iter().all(|(at, _)| *at > 120));
     }
 }
 
