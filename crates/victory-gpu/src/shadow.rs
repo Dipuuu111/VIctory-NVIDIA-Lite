@@ -3368,6 +3368,7 @@ fn slot_evict_windows(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         return;
     };
     let need = shared_window_evict_bytes(shared_budget, shared_used);
+    let emergency = shared_budget > 0 && shared_used.saturating_mul(100) >= shared_budget.saturating_mul(90);
     let Some(cutoff) = cutoff else {
         return;
     };
@@ -3406,7 +3407,12 @@ fn slot_evict_windows(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
                 continue;
             }
             let raw = windows::core::Interface::as_raw(&s.buffer) as usize;
-            if crate::texture::mapped_bytes(s.start as *const u8, s.len as usize) == 0 {
+            let unmapped = crate::texture::mapped_bytes(s.start as *const u8, s.len as usize) == 0;
+            // Normally only unmapped bindless slots are evicted; under >=90%
+            // WDDM NON_LOCAL emergency (where 16 GB hosts otherwise stall to
+            // <1 FPS and hit 0x8007000E), also allow evicting the oldest idle
+            // read-only bindless LOOSE windows (never shader-written).
+            if unmapped || (emergency && !s.written.load(Ordering::Relaxed)) {
                 unmapped_raws.insert(raw);
             }
             raws.insert(raw, ptr);

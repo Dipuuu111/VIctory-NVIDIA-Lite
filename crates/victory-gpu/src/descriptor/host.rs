@@ -3379,6 +3379,11 @@ impl HostHeap {
             return false;
         }
         self.unmake(index);
+        // Remove from `buffers` so `draw::heap_buffers` does not immediately
+        // re-mirror and re-allocate the evicted LOOSE window 16 frames later.
+        // If the title writes a new view to `index` or binds it in a table,
+        // `note_buffer` re-adds it automatically.
+        self.buffers.remove(index);
         true
     }
 
