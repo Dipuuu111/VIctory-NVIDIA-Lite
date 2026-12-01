@@ -201,6 +201,17 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// Bytes of its pieces taken and not free again (resting ones count).
+    held: u64,
+}
+
+/// Whether a piece is cut from the fullest block that has room for it
+/// (`VICTORY_POOL_FULLEST=0`: from the first one, as before). Cutting from
+/// the fullest lets sparse blocks empty out and return to Windows instead of
+/// staying fragmented across half-empty 32 MiB blocks on 8 GB GPUs.
+fn fullest_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_none_or(|v| v != "0"))
 }
 
 struct Pool<B> {
@@ -242,8 +253,12 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
+        let mut order: Vec<usize> = (0..self.blocks.len()).collect();
+        if fullest_first() {
+            order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
+        }
+        for i in order {
+            if let Some(block) = self.blocks[i].as_mut()
                 && ripe.is(block)
                 && let Some(start) = block.free.take(len, align)
             {
@@ -285,6 +300,7 @@ impl<B: Clone> Pool<B> {
         let block = self.blocks[i].as_mut()?;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
+        block.held += len;
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
@@ -307,7 +323,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms(), held: 0 });
         i
     }
 
@@ -329,6 +345,7 @@ impl<B: Clone> Pool<B> {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
+                block.held = block.held.saturating_sub(piece.len);
                 any |= block.free.whole(BLOCK);
             }
         }

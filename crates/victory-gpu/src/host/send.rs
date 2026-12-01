@@ -119,7 +119,16 @@ unsafe impl Send for Memory {}
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
+/// Overridable via `VICTORY_SEND_SPARE_MB`.
 fn kept() -> u64 {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    if let Some(mb) = *OVERRIDE.get_or_init(|| {
+        std::env::var("VICTORY_SEND_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    }) {
+        return mb << 20;
+    }
     if on_card() {
         256 << 20
     } else if crate::residency::limited_host_ram() {

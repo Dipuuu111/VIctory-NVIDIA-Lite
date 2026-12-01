@@ -47,7 +47,7 @@ pub(crate) fn listed(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after) || by_time(n))
 }
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to
@@ -122,6 +122,32 @@ fn world_on() -> bool {
 
 /// The first frame that ran 500 draws or more (`VICTORY_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// When that frame was presented.
+static WORLD_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// `VICTORY_CAPTURE_WORLD_SECONDS=<from>,<to>[,<every>]` (with
+/// `VICTORY_CAPTURE_WORLD`): also every `every`th frame (1) presented from
+/// `from` to `to` seconds after the first frame of 500 draws or more.
+fn by_time(n: u64) -> bool {
+    static SPEC: std::sync::OnceLock<Option<(f64, f64, u64)>> = std::sync::OnceLock::new();
+    let spec = *SPEC.get_or_init(|| parse_seconds(&std::env::var("VICTORY_CAPTURE_WORLD_SECONDS").ok()?));
+    let (Some(spec), Some(at)) = (spec, WORLD_AT.get()) else {
+        return false;
+    };
+    in_window(at.elapsed().as_secs_f64(), n, spec)
+}
+
+fn parse_seconds(v: &str) -> Option<(f64, f64, u64)> {
+    let mut it = v.split(',');
+    let from = it.next()?.trim().parse().ok()?;
+    let to = it.next()?.trim().parse().ok()?;
+    let every = it.next().and_then(|e| e.trim().parse().ok()).unwrap_or(1u64).max(1);
+    Some((from, to, every))
+}
+
+fn in_window(seconds: f64, n: u64, (from, to, every): (f64, f64, u64)) -> bool {
+    (from..=to).contains(&seconds) && n.is_multiple_of(every)
+}
 
 /// At the present of `frame`: the draws run on the host so far.
 pub(crate) fn frame_drew(frame: u64, drawn: u64) {
@@ -132,6 +158,7 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
         && drawn.saturating_sub(before) >= 500
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
     {
+        let _ = WORLD_AT.set(std::time::Instant::now());
         tracing::info!(frame, "the first frame of 500 draws or more: frames {} and {} are captured", frame + 2, frame + 6);
         #[cfg(feature = "diagnostics")]
         if let Some(folder) = folder() {

@@ -263,13 +263,20 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         _ => Ok(()),
     };
     let mut taken = vec![false; does.len()];
+    let mut taken_count = 0usize;
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
+    // Pre-collect only Copy / takeable Fill indices and Placed indices so the
+    // fixpoint and placed-order passes skip thousands of Refresh/Read steps.
+    let mut candidates = Vec::new();
+    let mut placed_indices = Vec::new();
     for (i, d) in does.iter().enumerate() {
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
             Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
+            Does::Copy { asked: false, .. } | Does::Fill { asked: false, to: true, .. } => candidates.push(i),
+            Does::Placed { .. } => placed_indices.push(i),
             _ => {}
         }
     }
@@ -279,7 +286,10 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
-            taken[i] = true;
+            if !taken[i] {
+                taken[i] = true;
+                taken_count += 1;
+            }
             if let Some((r, w)) = reads_writes(&does[i]) {
                 if w.0 < w.1 && meet(r, w) {
                     return Err("a copy onto itself");
@@ -292,16 +302,15 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if taken_count > MOST {
             return Err("too many steps depend on it");
         }
         let has_writes = !written.is_empty();
-        for (i, d) in does.iter().enumerate() {
-            // A fill that cannot be taken is looked at below.
-            if taken[i] || matches!(d, Does::Fill { to: false, .. } | Does::Refresh { .. }) {
-                continue;
+        candidates.retain(|&i| {
+            if taken[i] {
+                return false;
             }
-            if let Some((r, w)) = reads_writes(d) {
+            if let Some((r, w)) = reads_writes(&does[i]) {
                 let dep = if has_writes {
                     touched(&written, r) || touched(&written, w) || (w.0 < w.1 && touched(&read, w))
                 } else {
@@ -309,15 +318,17 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
                 };
                 if dep {
                     more.push(i);
+                    return false;
                 }
             }
-        }
+            true
+        });
     }
     // A copy at its place in a list comes after what is done in front of all
     // of them: as it should after the steps ahead of it, but not after those
     // behind it that read or write its bytes.
-    for (p, d) in does.iter().enumerate() {
-        if let Does::Placed { dst, src, len } = *d
+    for p in placed_indices {
+        if let Does::Placed { dst, src, len } = does[p]
             && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
         {
             let (to, from) = ((dst, dst + len), (src, src + len));
