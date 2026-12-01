@@ -1680,7 +1680,7 @@ fn workers() -> &'static Workers {
                         }
                     };
                     let _working = crate::timeline::span("a job for another thread");
-                    job();
+                    in_wide_job(job);
                 }
             });
         }
@@ -1688,10 +1688,51 @@ fn workers() -> &'static Workers {
     workers
 }
 
+thread_local! {
+    /// Whether this thread is running a job of [`wide`]'s.
+    static IN_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs a job of [`wide`]'s, noted as one ([`IN_WIDE`]).
+fn in_wide_job(job: Job) {
+    let was = IN_WIDE.replace(true);
+    job();
+    IN_WIDE.set(was);
+}
+
+/// Whether a job of [`wide`]'s queues work it spreads (`VICTORY_WIDE_NESTED=1`)
+/// instead of doing it itself.
+fn wide_nested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_NESTED").is_some_and(|v| v == "1"))
+}
+
+/// Whether [`Shadow::take`] / [`Shadow::take_all`] tells the snapshots and the
+/// card's dirty list once per refresh instead of once per run or page
+/// (`VICTORY_TAKE_BATCH=0`: per run/page).
+fn take_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TAKE_BATCH").is_none_or(|v| v != "0"))
+}
+
+/// The longest run [`Shadow::take`] reads from title memory in one go.
+const BULK_READ: usize = 1 << 20;
+
+/// Adds `(from, to)` to `runs`, joined with the last one where they touch.
+fn push_run(runs: &mut Vec<(usize, usize)>, (from, to): (usize, usize)) {
+    if from >= to {
+        return;
+    }
+    match runs.last_mut() {
+        Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
+        _ => runs.push((from, to)),
+    }
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
-    if jobs.len() < 2 {
+    if jobs.len() < 2 || (IN_WIDE.get() && !wide_nested()) {
         for job in jobs {
             job();
         }
@@ -1731,7 +1772,7 @@ fn wide(jobs: Vec<Job>) {
         match job {
             Some(job) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
+                in_wide_job(job)
             }
             None => break,
         }
@@ -4110,6 +4151,27 @@ impl Shadow {
         }
     }
 
+    /// [`Shadow::changed`] for each `(from, to)` in `runs`, taking the kept
+    /// lock once.
+    fn changed_ranges(&self, runs: impl Iterator<Item = (usize, usize)>) {
+        if !keeps() {
+            return;
+        }
+        let mut runs = runs.filter(|r| r.0 < r.1).peekable();
+        if runs.peek().is_none() {
+            return;
+        }
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.0.is_empty() {
+            return;
+        }
+        for (from, to) in runs {
+            for piece in self.pieces(from, to) {
+                kept.0[piece] = false;
+            }
+        }
+    }
+
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
@@ -4642,6 +4704,32 @@ impl Shadow {
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
+            // Plain copies (no compare, no landing): copy the bytes run by run,
+            // then tell the snapshots and the card's dirty list once instead of
+            // acquiring both locks on every run.
+            let plain = take_batch()
+                && runs.len() > 1
+                && !(self.carded()
+                    && (crate::host::upcheck::on()
+                        || self.changes_only.load(Ordering::Relaxed)
+                        || send_changed()
+                        || (self.landing.load(Ordering::Acquire) && land_echo())));
+            if plain {
+                for &(from, to, _) in &runs {
+                    self.copy_bytes(from, to);
+                }
+                let start = self.start as usize;
+                let end = (self.start + self.len) as usize;
+                let offsets = || {
+                    runs.iter()
+                        .map(|&(a, b, _)| (a.max(start), b.min(end)))
+                        .filter(|&(a, b)| a < b)
+                        .map(|(a, b)| (a - start, b - start))
+                };
+                self.changed_ranges(offsets());
+                self.card_changed_runs(offsets());
+                return bytes;
+            }
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
@@ -4749,9 +4837,7 @@ impl Shadow {
                 }
             }
         });
-        for &(lo, hi) in &dirty_runs {
-            self.changed(lo, hi);
-        }
+        self.changed_ranges(dirty_runs.iter().copied());
         self.card_changed_runs(dirty_runs.into_iter());
         to - from
     }
@@ -4760,7 +4846,7 @@ impl Shadow {
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
         thread_local! {
-            /// A page of title memory, as read.
+            /// A page or bulk run of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
@@ -4771,54 +4857,108 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        let batch = take_batch();
+        let mut changed: Vec<(usize, usize)> = Vec::new();
+        let mut card_runs: Vec<(usize, usize)> = Vec::new();
         TITLE.with_borrow_mut(|title| {
-            title.resize(PAGE, 0);
+            let total = to - from;
+            let bulk = batch && total <= BULK_READ && {
+                title.resize(total.max(PAGE), 0);
+                crate::host::read_into(from as *const u8, &mut title[..total])
+            };
+            if !bulk {
+                title.resize(PAGE.max(title.len()), 0);
+            }
             let mut at = from;
+            let (mut s0, mut s1, mut s2, mut s3) = (0u64, 0u64, 0u64, 0u64);
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
-                let title = &mut title[..n];
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                let title = if bulk {
+                    &mut title[at - from..at - from + n]
+                } else {
+                    let title = &mut title[..n];
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                    title
+                };
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
+                let offset = at - start;
                 let runs = if whole {
                     held.copy_from_slice(title);
-                    self.changed(at - start, at - start + n);
+                    if batch {
+                        push_run(&mut changed, (offset, offset + n));
+                        push_run(&mut card_runs, (offset, offset + n));
+                    } else {
+                        self.changed(offset, offset + n);
+                        self.card_changed(offset, offset + n);
+                    }
                     vec![(0, n)]
                 } else {
                     let runs = word_runs_and_update(at, title, held);
-                    for &(a, len) in &runs {
-                        self.changed(at - start + a, at - start + a + len);
+                    if batch {
+                        if let (Some(&(first, _)), Some(&(last, len))) = (runs.first(), runs.last()) {
+                            push_run(&mut changed, (offset + first, offset + last + len));
+                        }
+                        for &(a, len) in &runs {
+                            push_run(&mut card_runs, (offset + a, offset + a + len));
+                        }
+                    } else {
+                        for &(a, len) in &runs {
+                            self.changed(offset + a, offset + a + len);
+                        }
+                        self.card_changed_runs(runs.iter().map(|&(a, len)| (offset + a, offset + a + len)));
                     }
                     runs
                 };
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at - start, &was, held);
+                    crate::host::upcheck::note(self.id, offset, &was, held);
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                s0 += n as u64;
                 if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                    s1 += n as u64;
                 }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                s2 += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                s3 += runs.len() as u64;
                 at += n;
             }
+            if s0 != 0 {
+                SEND[0].fetch_add(s0, Ordering::Relaxed);
+            }
+            if s1 != 0 {
+                SEND[1].fetch_add(s1, Ordering::Relaxed);
+            }
+            if s2 != 0 {
+                SEND[2].fetch_add(s2, Ordering::Relaxed);
+            }
+            if s3 != 0 {
+                SEND[3].fetch_add(s3, Ordering::Relaxed);
+            }
         });
+        if !changed.is_empty() {
+            self.changed_ranges(changed.into_iter());
+        }
+        if !card_runs.is_empty() {
+            self.card_changed_runs(card_runs.into_iter());
+        }
         to - from
     }
 
-    /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
-    fn copy(&self, from: usize, to: usize) -> usize {
+    /// Copies title memory `[from, to)`, cut to the buffer, into the copy
+    /// without marking snapshots or card dirty ranges (caller batches them).
+    fn copy_bytes(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
-        if self.card.is_some() && from < to && crate::host::upcheck::on() {
+        if self.card.is_some() && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
                 // SAFETY: inside the mapping, as above.
@@ -4828,6 +4968,14 @@ impl Shadow {
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
+        to - from
+    }
+
+    /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    fn copy(&self, from: usize, to: usize) -> usize {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        self.copy_bytes(from, to);
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
