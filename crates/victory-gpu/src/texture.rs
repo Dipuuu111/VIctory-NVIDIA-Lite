@@ -1859,12 +1859,54 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         return false;
     }
     let size = layout.bytes_from(from) as usize;
-    with_read(size, |read| {
+    // Fast 48 KiB sample (three 16 KiB windows) taken when title memory last
+    // matched this host copy: if the sample differs now, skip the full read
+    // and hash. A matching sample still verifies the full digest as before.
+    // `VICTORY_TEXTURE_SAMPLE=0`: disable sampling.
+    let at = memory as usize as u64;
+    let sampled = texture_sample().then(|| fingerprint(at, size as u64));
+    let key = (memory as usize, size);
+    if let Some(now) = sampled
+        && let Some((was_held, was)) = unchanged_samples(|known| known.get(&key).copied())
+        && was_held == held
+        && was != now
+    {
+        return false;
+    }
+    let same = with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
         }
         digest(read) == held
-    })
+    });
+    if let Some(now) = sampled {
+        unchanged_samples(|known| {
+            if same {
+                if known.len() >= 1 << 16 {
+                    known.clear();
+                }
+                known.insert(key, (held, now));
+            } else {
+                known.remove(&key);
+            }
+        });
+    }
+    same
+}
+
+/// Whether [`unchanged`] checks a 48 KiB fingerprint sample before reading
+/// and hashing the whole texture (`VICTORY_TEXTURE_SAMPLE=0`: off).
+fn texture_sample() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAMPLE").is_none_or(|v| v != "0"))
+}
+
+type UnchangedSamples = std::collections::HashMap<(usize, usize), (Digest, u64)>;
+
+fn unchanged_samples<R>(visit: impl FnOnce(&mut UnchangedSamples) -> R) -> R {
+    static SAMPLES: std::sync::Mutex<Option<UnchangedSamples>> = std::sync::Mutex::new(None);
+    let mut known = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    visit(known.get_or_insert_with(Default::default))
 }
 
 /// Where the levels from `first` on of a title texture are: address and

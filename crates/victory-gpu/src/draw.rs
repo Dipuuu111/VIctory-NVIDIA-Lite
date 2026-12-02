@@ -3263,9 +3263,39 @@ impl State {
         // 1.6-2.2 s of each of the world's first twenty frames (run 20).
         // The rest waits for the next frames, as it does past the bytes.
         static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
+        let configured_ms = *SPAN_MS.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
-        }));
+        });
+        // During active open-world gameplay (once >= 1000 draws have been seen
+        // in a frame), cap the per-pass texture staging budget to an adaptive
+        // 3..=8 ms window (3 ms + 1 ms per 2,048 waiting slots) so driving
+        // through dense city blocks doesn't stall frame pacing for 16-250 ms.
+        // Set `VICTORY_TEXTURE_WORLD_MS=0` to disable the gameplay cap.
+        static WORLD_BASE_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        static WORLD_MAX_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        static IN_WORLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static LAST_DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static LAST_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let prev_frame = LAST_FRAME.swap(frame, Ordering::Relaxed);
+        if frame != prev_frame {
+            let now_drawn = drawn();
+            let prev_drawn = LAST_DRAWN.swap(now_drawn, Ordering::Relaxed);
+            if now_drawn.saturating_sub(prev_drawn) >= 1000 {
+                IN_WORLD.store(true, Ordering::Relaxed);
+            }
+        }
+        let world_base = *WORLD_BASE_MS.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_WORLD_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3)
+        });
+        let world_max = *WORLD_MAX_MS.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_WORLD_MAX_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8)
+        });
+        let effective_ms = if world_base > 0 && IN_WORLD.load(Ordering::Relaxed) {
+            (world_base + (on_time as u64) / 2048).min(world_max.max(world_base)).min(configured_ms)
+        } else {
+            configured_ms
+        };
+        let span = std::time::Duration::from_millis(effective_ms);
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
