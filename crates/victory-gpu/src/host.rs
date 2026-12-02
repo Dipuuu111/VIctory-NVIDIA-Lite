@@ -9399,12 +9399,12 @@ impl Batch {
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Filter out already-unchanged spans before `ask_ahead` (chunked across
-        // worker threads when large) so we do not query the kernel write watch
-        // or dispatch worker-pool slots for the ~93% of spans known to copy nothing.
-        const FEW: usize = 256;
+        // worker threads when >= 65 spans) so medium 100-256 span flushes don't
+        // run single-threaded on the submitting thread.
+        const FEW: usize = 64;
         let all = spans.len();
         let spans = if all > FEW {
-            const CHUNK: usize = 64;
+            const CHUNK: usize = 32;
             let spans_arc = std::sync::Arc::new(spans);
             let keep: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>> = std::sync::Arc::new(
                 (0..all).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
@@ -9453,14 +9453,20 @@ impl Batch {
                     Self::update(shadow, *from, *to);
                 }
             } else {
-                crate::shadow::wide_each(work_len, move |i| {
+                let span_chunk = if spans.len() >= 16 { 4 } else { 1 };
+                let due_len = due.len();
+                let jobs = due_len + spans.len().div_ceil(span_chunk);
+                crate::shadow::wide_each(jobs, move |i| {
                     // The textures first: they are the longer pieces.
-                    let Some(i) = i.checked_sub(due.len()) else {
+                    let Some(c) = i.checked_sub(due_len) else {
                         due[i].refresh();
                         return;
                     };
-                    let (shadow, from, to) = &spans[i];
-                    Self::update(shadow, *from, *to);
+                    let start = c * span_chunk;
+                    let end = (start + span_chunk).min(spans.len());
+                    for (shadow, from, to) in &spans[start..end] {
+                        Self::update(shadow, *from, *to);
+                    }
                 });
             }
             if ahead {
