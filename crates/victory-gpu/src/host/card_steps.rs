@@ -412,6 +412,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
 
 /// Whether a refresh of `does` brings a host copy other than `shadow` up to
 /// date in `[from, to)`.
+#[cfg(test)]
 fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
     does.iter().any(|d| match *d {
         Does::Refresh { shadow: s, from: a, to: b } => s != shadow && meet((a, b), (from, to)),
@@ -738,8 +739,9 @@ impl Host {
         // buffer between their bytes are.
         let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::default();
         // Some 2,800 fills a frame, of a few hundred places: what holds each
-        // is looked for once, as long as no copy is added to the writers.
+        // is looked for once, as long as no overlapping copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
+        let mut refreshes: Option<Vec<(usize, usize, usize)>> = None;
         let mut room = HashMap::default();
         let mut end = 0u64;
         for &(i, level) in &chosen {
@@ -779,7 +781,16 @@ impl Host {
             let to = match does[i] {
                 Does::Copy { .. } => {
                     let to = holder(&writers, dst, dst + len)?;
-                    if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
+                    let to_key = Arc::as_ptr(&to) as usize;
+                    let refs = refreshes.get_or_insert_with(|| {
+                        does.iter()
+                            .filter_map(|d| match *d {
+                                Does::Refresh { shadow, from, to } => Some((shadow, from, to)),
+                                _ => None,
+                            })
+                            .collect()
+                    });
+                    if refs.iter().any(|&(s, a, b)| s != to_key && meet((a, b), (dst, dst + len))) {
                         return Err("another host copy of what it writes is read");
                     }
                     if !mapped(dst, dst + len, &mut room) {
@@ -793,7 +804,7 @@ impl Host {
                         to: dst + len,
                         copy: true,
                     });
-                    held.clear();
+                    held.retain(|&(s, l), _| !(s < dst + len && dst < s + l));
                     To::Copy(to, dst)
                 }
                 _ => match fills[i].take() {
