@@ -22,34 +22,40 @@ Upstream builds are primarily tuned for desktop workstations with 32–64 GB of 
 
 ## Current Status: Improvements, Trade-Offs & What's Left
 
-### Measured Stability & Native 1080p Performance (`5731c480`)
-All measurements below are from an **RTX 5060 Laptop (8 GB VRAM, `7,131 MiB` budget) / 16 GB RAM (`7,189 MiB` WDDM shared cap) / Zen 4 16-thread CPU** on Windows 11 at **pure native `1920x1080`** (Series S profile, **no DLSS, no FSR, no Frame Generation**):
+### Measured Stability & Native 1080p / 1440p Performance (`79fe044a`)
+All measurements below are from an **RTX 5060 Laptop (8 GB VRAM, `7,131 MiB` local budget) / 16 GB RAM (`7,189 MiB` WDDM shared cap) / Zen 4 16-thread CPU** on Windows 11 at **pure native resolution** (**no DLSS, no FSR, no Frame Generation**):
 
-| Scene / Workload | Typical Native 1080p FPS | Frame Time & Draws | Notes |
-| :--- | :--- | :--- | :--- |
-| **Menus & Loading Screens** | `34-141 FPS` | `7-29 ms` (`1-120 draws/frame`) | Smooth and responsive |
-| **Opening / Early World (Warmed Cache)** | `10.9-14.2 FPS` | `70-92 ms` (`1,900-6,100 draws/frame`) | Steady once shaders/PSOs are warmed |
-| **Heavy Transitions / Mid-Mission** | `2.0-4.8 FPS` | `207-504 ms` (`6,000-12,000 draws/frame`) | Brief `0.5-1.0 FPS` dips while new zone PSOs & buffers stream in |
-| **Dense Action / High-Speed Chase** | `~2 FPS` (`0.2-4.8 FPS`) | `207-5,600+ ms` (`7,400-16,043 draws/frame`) | Severe stalls once WDDM `NON_LOCAL` crosses `7,189 MiB` (`103%`) |
+| Workload / Mode | Warm Avg / Med FPS | Min / Peak FPS | Frame Time & Stability | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **Menus & Loading Screens** | `30–141 FPS` | — | `7–33 ms` (`1–120 draws/frame`) | Smooth and responsive |
+| **Series S Native `1080p` Open-World Driving (`79fe044a`)** | `9.1–9.7 FPS` / `9.3–9.9 FPS` | `4.8–5.7` / `12.1 FPS` | `~101–105 ms` prep; `0` frames `>= 250 ms` in 4-min verify (`207.2 ms` max) | Steady cruising `10–11+ FPS`, `~5.5–5.9 GiB` VRAM, `0` crashes / `0` errors |
+| **Series S Native `1080p` 30-Min Continuous Soak** | `8.0–9.4 FPS` | `3.2–5.7` / `11.9 FPS` | `0` crashes / `0` errors across 30+ min continuous open-world driving | WDDM `NON_LOCAL` self-heals cleanly without OOM |
+| **Series X Native `1440p` (`f85c1683`+)** | `6.6 FPS` / `7.0 FPS` | `1.0` / `10.2 FPS` | 10-min continuous soak, `~7.76 GiB` VRAM, `0` crashes / `0` `0x80070057` errors | Fixed `SetDescriptorHeaps` `E_INVALIDARG` crash in Series X mode |
 
 ### Cold vs. Warmed Shaders & Pipelines
-- **Cold / First visit to a new zone:** Translating shaders and compiling D3D12 Pipeline State Objects (PSOs) on the fly causes multi-second hitches, brief missing draws (`dropped without a host pipeline`), and low initial FPS (`0.5-3 FPS`).
-- **Warmed cache (subsequent runs / pre-translated shader cache):** Eliminates runtime shader translation overhead and brings early world scenes up to **`10.9-14.2 FPS`** native 1080p. First visits to brand-new zones still compile unseen PSOs on demand, and late-session dense scenes remain limited by WDDM `NON_LOCAL` saturation rather than shader translation.
+- **Cold / First visit to a new zone:** Translating shaders and compiling D3D12 Pipeline State Objects (PSOs) on the fly causes multi-second hitches, brief missing draws (`dropped without a host pipeline`), and low initial FPS (`0.5–3 FPS`).
+- **Warmed cache (subsequent runs / pre-translated shader cache):** Eliminates runtime shader translation overhead and brings open-world native `1080p` driving to **`9.1–9.9 FPS` median (`12.1 FPS` peak)** with **`0` frames `>= 250 ms`** during steady driving.
 
 ### What Improved
-- **27+ minutes continuous stability on 8 GB VRAM / 16 GB RAM laptops:** Longest verified run now reaches **27 min 14 s** continuously across multiple heavy scene transitions and into active chase gameplay (up from ~11 min previously), with WDDM shared GPU memory visibly recovering three separate times (`5,662 -> 4,911 MiB`, `6,592 -> 4,926 MiB`, and `6,178 -> 4,775 MiB`) instead of crashing immediately on transition.
+- **30+ minutes continuous stability on 8 GB VRAM / 16 GB RAM laptops:** Verified across 10-minute and 30-minute continuous open-world driving soaks with **0 crashes and 0 D3D12 errors**, with WDDM shared GPU memory self-healing (`5,616 -> 5,024 MiB`, `5,619 -> 4,949 MiB`) instead of crashing on streaming transitions.
+- **Series X `1440p` `0x80070057` (`E_INVALIDARG`) fix (`f85c1683`):** Fixed invalid descriptor-heap / copy-region parameters that crashed Series X mode shortly after entering the world, verified over a 10-minute `1440p` soak with zero errors.
+- **Sustained CPU submission-thread speedups (`278eb0ff` → `79fe044a`):**
+  - Sampled `48 KiB` `texture::unchanged` check and adaptive `3..=8 ms` gameplay texture pass budget (`278eb0ff`).
+  - Parallelized `65..=256` span `refresh_front` scans and chunked `refresh_front` buffer updates (`2a4ac1ec`).
+  - Targeted `held.retain(...)` invalidation + lazy `Does::Refresh` pre-filtering in `card_steps.rs` and single-pass `send::take` (`113c513f`).
+  - Lock-free atomic work-stealing in `land::Pool::each` (`363c15ae`), eliminating `2 * N` per-item mutex locks across background copy-back landing, `merge_under_writes`, `send::take`, and descriptor heap sync.
+  - Reusable thread-local scratch `Vec`s in `Shadow::take` / `word_runs_and_update_into` (eliminating ~2,000 per-page heap alloc/frees per frame) and pre-sized `front_spans` (`79fe044a`).
 - **Unpinned `BufferSweep` & unmapped bindless `LOOSE` eviction:** Converting `BufferSweep` spans to `Weak<Shadow>` (`0aca5809`) and evicting unmapped bindless `LOOSE` buffer slots (`5731c480`) eliminated the `4+ GB` loading-screen shadow leak that previously triggered `0x887A0007` device resets.
-- **Better crash diagnostics out of the box:** Every GPU failure logs exact local VRAM, WDDM shared VRAM, physical RAM, OS commit, `Shadow` breakdown (`shadow_loose_list_mib`, `shadow_loose_slot_mib`, `shadow_loose_unmapped_mib`), and optional lightweight DRED breadcrumbs even in release builds.
-- **Plug-and-play input:** Mouse + keyboard and controller auto-switching works out of the box without manual toggle scripts.
+- **Better crash diagnostics & plug-and-play input:** Every GPU failure logs exact local VRAM, WDDM shared VRAM, physical RAM, OS commit, `Shadow` breakdown, and optional lightweight DRED breadcrumbs even in release builds; mouse + keyboard and controller auto-switch out of the box.
 
 ### Current Trade-Offs & Known Limitations
-- **Late-session WDDM shared-memory ceiling (`0x8007000E`) & chase stalls:** Windows hard-caps `NON_LOCAL` shared GPU memory at ~50% of physical RAM (`~7,189 MiB` on 16 GB hosts) regardless of pagefile size. Telemetry from the 27-minute run confirms that during extended dense action, `~5.5 GB` of **still-mapped** `LOOSE` shadow buffers stay live in `NON_LOCAL` (`shadow_loose_unmapped_mib` was only `4-16 MiB`), pushing `shared_vram_used_mib` to `7,333-7,445 / 7,189 MiB`, stalling buffer copies (`75-240 ms/frame`), and eventually hitting `0x8007000E` (`no upload buffer` / `no shared buffer`).
-- **Transition frametime jitter:** When WDDM shared GPU memory crosses the 78-86% threshold on 16 GB hosts, faster 250 ms sweeps and `K32EmptyWorkingSet` trims prioritize crash survival over raw frame pacing.
+- **CPU submission thread remains the primary FPS ceiling:** Native `1080p` open-world driving currently spends `~101–105 ms/frame` on the submitting thread (`~51–53 ms` in `lists' steps`, of which `~33 ms` is `refreshes`, plus `~13 ms` `card copies` and `~8–9 ms` `card_steps` planning).
+- **Late-session WDDM shared-memory pressure on 16 GB hosts:** Windows hard-caps `NON_LOCAL` shared GPU memory at ~50% of physical RAM (`~7,189 MiB` on 16 GB hosts). When pressure crosses 78–86%, faster 250 ms sweeps and `K32EmptyWorkingSet` trims prioritize crash survival over raw frame pacing.
 
 ### What's Left (Roadmap)
-- **Evict cold mapped `LOOSE` shadow buffers (`ID3D12Device::Evict` / residency paging):** Page cold, still-mapped `LOOSE` shadow windows out of WDDM `NON_LOCAL` residency so extended dense chases stay safely under the `7,189 MiB` cap instead of stalling to ~2 FPS.
-- **Pre-boot pipeline warm-up:** Add a clean pre-boot pipeline warm-up flow so new zones don't hitch on first-visit PSO compilation.
-- **Higher raw native 1080p FPS:** Once `NON_LOCAL` stays under budget across long sessions, optimize remaining CPU submission hot paths (`refreshes`, `card copies`, `write watch`) to push steady native 1080p gameplay from `11-14 FPS` toward `20-25+ FPS` without upscaling or frame generation.
+- **Cut remaining `lists' steps` (`~51–53 ms`) & `refreshes` (`~33 ms`) CPU overhead:** Profile the remaining ~15 ms outside refreshes/copies inside `lists' steps` and optimize `Shadow::copy_stale` / `take_all` bandwidth (`~95 MB/frame`).
+- **VRAM-pressure PSO eviction (8 GB GPUs):** Evict long-idle non-console compute pipelines when adapter-local VRAM crosses 90% of budget (stopping below 75%), rebuilding on demand—especially helpful for Series X `1440p` on 8 GB cards.
+- **Evict cold mapped `LOOSE` shadow buffers (`ID3D12Device::Evict` / residency paging):** Page cold, still-mapped `LOOSE` shadow windows out of WDDM `NON_LOCAL` residency during extended heavy sessions.
 
 ---
 ## Progress & Optimizations Implemented
