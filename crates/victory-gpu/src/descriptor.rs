@@ -878,6 +878,7 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
 /// `heap`, if that heap still exists, the constant buffer view of `size`
 /// bytes of `buffer` at `gpu`.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn constant_slot(
     heap: usize,
     index: u32,
@@ -891,6 +892,39 @@ pub(crate) fn constant_slot(
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.constant_at(index, buffer, gpu, size);
+    }
+}
+
+/// Batched [`constant_slot`] for a slice of `(heap, index, offset, size)`
+/// entries sharing `buffer` (whose GPU virtual address is `buffer_gpu`):
+/// acquires `SHADER_HEAPS` once per batch and caches the last resolved heap.
+#[cfg(windows)]
+pub(crate) fn constant_slots(
+    slots: &[(usize, u32, u64, u32)],
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    buffer_gpu: u64,
+) {
+    if slots.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut last: (usize, Option<&host::HostHeap>) = (0, None);
+    for &(heap, index, offset, size) in slots {
+        let host = if heap == last.0 {
+            last.1
+        } else {
+            let found = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                // SAFETY: registered heaps are live while `SHADER_HEAPS` is held.
+                unsafe { &*(heap as *const Heap) }.host.get().and_then(|o| o.as_ref())
+            } else {
+                None
+            };
+            last = (heap, found);
+            found
+        };
+        if let Some(host) = host {
+            host.constant_at_with_base(index, buffer, buffer_gpu, offset, size);
+        }
     }
 }
 

@@ -877,17 +877,19 @@ impl Host {
         spent.next("steps on the card: the slots");
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
-        // order.)
-        let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
-            for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
-                }
+        // order. Pre-bucket once so each worker scans only its own slots and
+        // acquires `SHADER_HEAPS` once instead of once per slot.)
+        let parts = if ops.len() < 256 { 1 } else { 6 };
+        let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> =
+            (0..parts).map(|_| Vec::with_capacity(ops.len() / parts + 16)).collect();
+        for op in &ops {
+            if let To::Slot(heap, index) = op.to {
+                let part = (index as usize / 4) % parts;
+                buckets[part].push((heap, index, op.at, op.len as u32));
             }
+        }
+        crate::land::each_under(parts, &|part| {
+            crate::descriptor::constant_slots(&buckets[part], &own.between, gpu);
         });
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
