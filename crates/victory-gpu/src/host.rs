@@ -9014,12 +9014,17 @@ const FRONT_REFRESH_GAP: usize = 64 << 10;
 /// What a part refreshes of a copy it has given to its shaders stays where it
 /// stands: around what they write. What a later part refreshes is the
 /// title's bytes of before either.
+#[cfg(test)]
 fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, RefreshRanges)> {
-    let mut at: ByCopy<usize> = ByCopy::default();
+    front_spans_with_cap(steps, 0)
+}
+
+fn front_spans_with_cap(steps: impl Iterator<Item = Touch>, cap: usize) -> Vec<(usize, RefreshRanges)> {
+    let mut at: ByCopy<usize> = ByCopy::with_capacity_and_hasher(cap, Default::default());
     // (Copy, ranges), in the order they come, and the part that gave it to
     // shaders last.
-    let mut spans: Vec<(usize, RefreshRanges)> = Vec::new();
-    let mut given: Vec<u32> = Vec::new();
+    let mut spans: Vec<(usize, RefreshRanges)> = Vec::with_capacity(cap);
+    let mut given: Vec<u32> = Vec::with_capacity(cap);
     let (mut part, mut last) = (1, usize::MAX);
     for step in steps {
         match step {
@@ -9381,7 +9386,7 @@ impl Batch {
                 }
             }
         }
-        let found = front_spans(self.touches.drain(..));
+        let found = front_spans_with_cap(self.touches.drain(..), self.spans.len());
         let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::with_capacity(found.len());
         self.front = true;
         for (key, ranges) in found {

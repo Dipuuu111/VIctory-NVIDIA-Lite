@@ -2512,30 +2512,39 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
 /// writes each differing 32-byte AVX2 chunk into `held` during the compare
 /// pass itself, avoiding a second pass and tens of thousands of tiny
 /// `copy_from_slice` calls per frame.
+#[cfg(test)]
 fn word_runs_and_update(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    word_runs_and_update_into(at, title, held, &mut runs);
+    runs
+}
+
+/// Reusable-buffer version of [`word_runs_and_update`] so `Shadow::take` avoids
+/// allocating and freeing a `Vec` on every 64 KiB page.
+fn word_runs_and_update_into(at: usize, title: &[u8], held: &mut [u8], runs: &mut Vec<(usize, usize)>) {
+    runs.clear();
     #[cfg(target_arch = "x86_64")]
     if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
-        return unsafe { word_runs_and_update_avx2(title, held) };
+        unsafe { word_runs_and_update_avx2_into(title, held, runs) };
+        return;
     }
-    let runs = dword_runs(at, title, held, 0);
-    for &(a, len) in &runs {
+    *runs = dword_runs(at, title, held, 0);
+    for &(a, len) in runs.iter() {
         held[a..a + len].copy_from_slice(&title[a..a + len]);
     }
-    runs
 }
 
 /// # Safety
 /// AVX2, and two slices of one length, whole words.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn word_runs_and_update_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+unsafe fn word_runs_and_update_avx2_into(title: &[u8], held: &mut [u8], runs: &mut Vec<(usize, usize)>) {
     use std::arch::x86_64::*;
-    let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut push = |from: usize, len: usize| match runs.last_mut() {
         Some((a, n)) if *a + *n == from => *n += len,
         _ => {
-            if runs.is_empty() {
+            if runs.capacity() < 128 {
                 runs.reserve(128);
             }
             runs.push((from, len));
@@ -2580,7 +2589,6 @@ unsafe fn word_runs_and_update_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize
         }
         i += 4;
     }
-    runs
 }
 
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
@@ -4846,8 +4854,10 @@ impl Shadow {
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
         thread_local! {
-            /// A page or bulk run of title memory, as read.
-            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            /// A page or bulk run of title memory, as read, plus reusable
+            /// scratch vectors for per-page changed runs.
+            static SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<(usize, usize)>, Vec<(usize, usize)>, Vec<(usize, usize)>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
@@ -4858,9 +4868,9 @@ impl Shadow {
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
         let batch = take_batch();
-        let mut changed: Vec<(usize, usize)> = Vec::new();
-        let mut card_runs: Vec<(usize, usize)> = Vec::new();
-        TITLE.with_borrow_mut(|title| {
+        SCRATCH.with_borrow_mut(|(title, page_runs, changed, card_runs)| {
+            changed.clear();
+            card_runs.clear();
             let total = to - from;
             let bulk = batch && total <= BULK_READ && {
                 title.resize(total.max(PAGE), 0);
@@ -4888,42 +4898,44 @@ impl Shadow {
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
                 let offset = at - start;
-                let runs = if whole {
+                if whole {
                     held.copy_from_slice(title);
                     if batch {
-                        push_run(&mut changed, (offset, offset + n));
-                        push_run(&mut card_runs, (offset, offset + n));
+                        push_run(changed, (offset, offset + n));
+                        push_run(card_runs, (offset, offset + n));
                     } else {
                         self.changed(offset, offset + n);
                         self.card_changed(offset, offset + n);
                     }
-                    vec![(0, n)]
+                    s0 += n as u64;
+                    s2 += n as u64;
+                    s3 += 1;
                 } else {
-                    let runs = word_runs_and_update(at, title, held);
+                    word_runs_and_update_into(at, title, held, page_runs);
                     if batch {
-                        if let (Some(&(first, _)), Some(&(last, len))) = (runs.first(), runs.last()) {
-                            push_run(&mut changed, (offset + first, offset + last + len));
+                        if let (Some(&(first, _)), Some(&(last, len))) = (page_runs.first(), page_runs.last()) {
+                            push_run(changed, (offset + first, offset + last + len));
                         }
-                        for &(a, len) in &runs {
-                            push_run(&mut card_runs, (offset + a, offset + a + len));
+                        for &(a, len) in page_runs.iter() {
+                            push_run(card_runs, (offset + a, offset + a + len));
                         }
                     } else {
-                        for &(a, len) in &runs {
+                        for &(a, len) in page_runs.iter() {
                             self.changed(offset + a, offset + a + len);
                         }
-                        self.card_changed_runs(runs.iter().map(|&(a, len)| (offset + a, offset + a + len)));
+                        self.card_changed_runs(page_runs.iter().map(|&(a, len)| (offset + a, offset + a + len)));
                     }
-                    runs
-                };
+                    s0 += n as u64;
+                    if page_runs.is_empty() {
+                        s1 += n as u64;
+                    } else {
+                        s2 += page_runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                        s3 += page_runs.len() as u64;
+                    }
+                }
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, offset, &was, held);
                 }
-                s0 += n as u64;
-                if runs.is_empty() {
-                    s1 += n as u64;
-                }
-                s2 += runs.iter().map(|r| r.1 as u64).sum::<u64>();
-                s3 += runs.len() as u64;
                 at += n;
             }
             if s0 != 0 {
@@ -4938,13 +4950,13 @@ impl Shadow {
             if s3 != 0 {
                 SEND[3].fetch_add(s3, Ordering::Relaxed);
             }
+            if !changed.is_empty() {
+                self.changed_ranges(changed.drain(..));
+            }
+            if !card_runs.is_empty() {
+                self.card_changed_runs(card_runs.drain(..));
+            }
         });
-        if !changed.is_empty() {
-            self.changed_ranges(changed.into_iter());
-        }
-        if !card_runs.is_empty() {
-            self.card_changed_runs(card_runs.into_iter());
-        }
         to - from
     }
 
