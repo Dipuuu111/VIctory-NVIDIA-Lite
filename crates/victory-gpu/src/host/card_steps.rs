@@ -882,10 +882,20 @@ impl Host {
         let parts = if ops.len() < 256 { 1 } else { 6 };
         let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> =
             (0..parts).map(|_| Vec::with_capacity(ops.len() / parts + 16)).collect();
+        // Keep only the last fill per `(heap, index)` since all card-step
+        // descriptor updates run before the submission's command lists.
+        let mut seen: HashMap<(usize, u32), (usize, usize)> = HashMap::default();
         for op in &ops {
             if let To::Slot(heap, index) = op.to {
                 let part = (index as usize / 4) % parts;
-                buckets[part].push((heap, index, op.at, op.len as u32));
+                let entry = (heap, index, op.at, op.len as u32);
+                if let Some(&(p, pos)) = seen.get(&(heap, index)) {
+                    buckets[p][pos] = entry;
+                } else {
+                    let pos = buckets[part].len();
+                    buckets[part].push(entry);
+                    seen.insert((heap, index), (part, pos));
+                }
             }
         }
         crate::land::each_under(parts, &|part| {

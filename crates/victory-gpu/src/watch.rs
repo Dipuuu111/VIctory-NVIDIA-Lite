@@ -755,19 +755,21 @@ pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec
             None
         }
     };
-    if let Some(now) = ahead(&journal(), out) {
-        return Some(now);
-    }
-    // Read-only since an asking noted it: the bits first, then the journal.
-    if guarded && published(start, end) {
-        #[cfg(feature = "diagnostics")]
-        {
-            tally(2, 1);
-            crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
-        }
+    {
         let j = journal();
-        fill(&j, out);
-        return Some(next_asking());
+        if let Some(now) = ahead(&j, out) {
+            return Some(now);
+        }
+        // Read-only since an asking noted it: the bits first, then the journal.
+        if guarded && published(start, end) {
+            #[cfg(feature = "diagnostics")]
+            {
+                tally(2, 1);
+                crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+            }
+            fill(&j, out);
+            return Some(next_asking());
+        }
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.

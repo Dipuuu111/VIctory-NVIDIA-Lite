@@ -816,7 +816,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// many.
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 512 << 10 {
+    if bytes > 128 << 10 {
         wide(copy_jobs(copies));
         return;
     }
@@ -4529,7 +4529,7 @@ impl Shadow {
             let mut written = WRITTEN.with(|buf| buf.take());
             let copied = crate::watch::writes_into(from, to, true, &mut written).map(|now| {
                 // (A range whose blocks rest after a write has no guard now.)
-                let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+                let guarded = self.watched.load(Ordering::Relaxed) == GUARDED || crate::watch::guarded(from, to);
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 self.copy_stale(from, to, now, &written)
             });
