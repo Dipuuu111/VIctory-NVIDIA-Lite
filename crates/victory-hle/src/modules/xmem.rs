@@ -119,6 +119,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
+            if !base.is_null() {
+                noncoherent_no_back(asked as u64, flags, base as usize, size);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -194,8 +197,35 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
+    if !at.is_null() {
+        noncoherent_no_back(asked as u64, flags, at as usize, size);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
+}
+
+/// `VICTORY_NONCOHERENT_NO_BACK` (on by default, `0` to disable; ported from
+/// Darner `79548f7e`): graphics memory without `PAGE_GRAPHICS_COHERENT`
+/// (`0x20000`) is treated as write-combined memory (`VICTORY_WC_NO_BACK`) so
+/// shader writes there stay on the card instead of being copied back into
+/// title memory.
+fn noncoherent_no_back(protect: u64, flags: u64, at: usize, size: usize) {
+    const GRAPHICS: u64 = 0x3; // XMEM_GRAPHICS (and the 32-bit form)
+    const COHERENT: u64 = 0x2_0000; // PAGE_GRAPHICS_COHERENT
+    const GPU_ACCESS: u64 = 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x1_0000;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_NONCOHERENT_NO_BACK").is_none_or(|v| v != "0"));
+    if !on || at == 0 || size == 0 || flags & GRAPHICS != GRAPHICS || protect & COHERENT != 0 || protect & GPU_ACCESS == 0 {
+        return;
+    }
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        mb = size >> 20,
+        protect = format_args!("{protect:#x}"),
+        flags = format_args!("{flags:#x}"),
+        "graphics memory not kept coherent: shader writes are not copied back (VICTORY_NONCOHERENT_NO_BACK)"
+    );
+    victory_gpu::title_memory_write_combined(at, size);
 }
 
 /// What the title asks its memory to be (the console's protection, with the
