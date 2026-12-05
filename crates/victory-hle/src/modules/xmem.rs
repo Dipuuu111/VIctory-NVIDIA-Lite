@@ -84,6 +84,48 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// `VICTORY_HEAP_TWIN=1` with the build's heap known: the title's graphics heap
+/// is plain private memory below 4 GiB that the kernel watches for writes.
+static PRIVATE_HEAP: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+fn in_private_heap(at: usize, len: usize) -> bool {
+    let end = PRIVATE_HEAP[1].load(Ordering::Relaxed);
+    end != 0 && at >= PRIVATE_HEAP[0].load(Ordering::Relaxed) && at.saturating_add(len) <= end
+}
+
+fn private_heap(size: usize) -> Option<usize> {
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: 0x1_0000 as *mut c_void,
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a new allocation; `parameter` points at `requirements` which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            size,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+            &mut parameter,
+            1,
+        )
+    } as usize;
+    if at == 0 {
+        tracing::warn!(size, error = %std::io::Error::last_os_error(), "the title's graphics heap as private memory refused: reserved as always (VICTORY_HEAP_TWIN)");
+        return None;
+    }
+    PRIVATE_HEAP[0].store(at, Ordering::Relaxed);
+    PRIVATE_HEAP[1].store(at + size, Ordering::Relaxed);
+    victory_gpu::title_memory_allocated(at, size);
+    victory_gpu::title_heap_private(at, size);
+    tracing::info!(at = format_args!("{at:#x}"), mb = size >> 20, "the title's graphics heap is private memory the kernel watches for writes (VICTORY_HEAP_TWIN)");
+    Some(at)
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -94,6 +136,28 @@ pub extern "system" fn XMemVirtualAlloc(
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
+    }
+    // The title's graphics heap as private memory (`VICTORY_HEAP_TWIN=1`).
+    if base.is_null()
+        && flags & ADDRESS_32BIT != 0
+        && let Some((heap_kind, heap_size)) = victory_gpu::heap_twin_wanted()
+        && kind == heap_kind
+        && size == heap_size
+        && let Some(at) = private_heap(size)
+    {
+        if protect & 0x400 != 0 {
+            victory_gpu::title_memory_write_combined(at, size);
+        }
+        noncoherent_no_back(protect as u64, flags, at, size);
+        return at as *mut c_void;
+    }
+    // One of its parts made: already there.
+    if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
+        if protect & 0x400 != 0 {
+            victory_gpu::title_memory_write_combined(base as usize, size);
+        }
+        noncoherent_no_back(protect as u64, flags, base as usize, size);
+        return base;
     }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -310,7 +374,7 @@ type FreeRoutine = extern "system" fn(*mut c_void, u64);
 /// The allocation and free routines the title's exe exports as
 /// `__XMemAllocationHooks__` (the title does): `XMemAlloc` and
 /// `XMemFree` call them, for the title's own calls and its middleware's;
-/// the `…Default` exports do not.
+/// the `â€¦Default` exports do not.
 fn hooks() -> [usize; 2] {
     static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let at = match AT.get() {
@@ -1299,6 +1363,9 @@ pub extern "system" fn XMemMapPhysicalPages(
 /// touched ([`lazy_views`], [`soft_views`]).
 fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) -> *mut c_void {
     let base = address as usize;
+    if in_private_heap(base, n * PAGE) {
+        return address;
+    }
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -1363,6 +1430,13 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 ) -> BOOL {
     if addresses.is_null() {
         return 0;
+    }
+    if PRIVATE_HEAP[1].load(Ordering::Relaxed) != 0 {
+        // SAFETY: the title passes `n` addresses.
+        let all = (0..n).all(|i| in_private_heap(unsafe { *addresses.add(i) } as usize, PAGE));
+        if all {
+            return 1;
+        }
     }
     lift_thread();
     if side_by_side() > 1 && n > 1 {
@@ -2792,6 +2866,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.
     materialize_for(address as usize, size, Touch::TitleCall);
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 && in_private_heap(address as usize, size) {
+        return 1;
+    }
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);

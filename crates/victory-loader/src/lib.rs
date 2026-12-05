@@ -23,6 +23,8 @@
 
 #[cfg(windows)]
 mod console_insn;
+#[cfg(windows)]
+pub mod cbv_align;
 mod crash;
 pub mod frame_rate;
 pub mod prepare;

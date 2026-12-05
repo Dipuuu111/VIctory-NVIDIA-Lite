@@ -4583,7 +4583,9 @@ impl State {
                 continue;
             };
             let heap = self.heap_of(table).and_then(|heap| Some((heap, heap.host()?)));
-            let snapshot = group.has_cbv
+            let cbvs_fresh = group.has_cbv
+                && !(crate::heap_twin::cbv_direct() && cbvs_direct(group, table));
+            let snapshot = cbvs_fresh
                 || heap.is_some_and(|(heap, host)| group.needs_snapshot(heap, host.count(), table));
             bindings.push(Some(TableBinding { table, heap, snapshot }));
         }
@@ -5799,7 +5801,31 @@ impl RecordHash {
     }
 }
 
+/// A constant buffer view read where the title wrote it, in the graphics
+/// heap's twin (`crate::heap_twin`, `VICTORY_CBV_ALIGN`): nothing to bring up
+/// to date, and no copy at 256 bytes to make.
+fn constant_direct(view: &View) -> bool {
+    let &View::Constant(address, size) = view else {
+        return false;
+    };
+    let bytes = u64::from(size).next_multiple_of(256).max(256);
+    address.is_multiple_of(256)
+        && crate::heap_twin::constants_at(address, bytes).is_some_and(|(_, gpu)| gpu.is_multiple_of(256))
+}
+
+/// Whether every constant buffer view of `group`'s table at `table` reads in
+/// the twin ([`constant_direct`]).
+fn cbvs_direct(group: &TableGroup, table: u64) -> bool {
+    group.entries.iter().filter(|u| u.kind == ResourceType::Cbv).all(|u| {
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        crate::descriptor::view(handle).is_some_and(|view| constant_direct(&view))
+    })
+}
+
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    if kind == ResourceType::Cbv && crate::heap_twin::cbv_direct() && constant_direct(view) {
+        return;
+    }
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);

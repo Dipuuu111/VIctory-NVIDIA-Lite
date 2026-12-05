@@ -733,6 +733,20 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some((now, out))
 }
 
+/// [`writes`], only the pages written after asking `after` (the graphics heap's twin).
+pub(crate) fn writes_after(start: usize, end: usize, guarded: bool, after: u64) -> Option<(u64, Vec<(usize, u64)>)> {
+    let (now, mut out) = writes(start, end, guarded)?;
+    out.retain(|&(_, w)| w > after);
+    Some((now, out))
+}
+
+/// Whether the kernel watches the writes of `[start, end)` (or, `guarded`,
+/// they can be tracked by guards).
+pub(crate) fn can_track(start: usize, end: usize, guarded: bool) -> bool {
+    let mut scratch = Vec::new();
+    writes_into(start, end, guarded, &mut scratch).is_some()
+}
+
 /// Like [`writes`], reusing `out` to avoid per-refresh heap allocations.
 pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     // Guarding asks Windows about the pages and protects them: a lazy view

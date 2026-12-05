@@ -77,6 +77,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
     // Pipelines the title makes are written down, for `victory warm`
     ("VICTORY_PIPELINE_BOOK", "1"),
+    // Graphics heap twin and 256-byte constant buffers (level 1)
+    ("VICTORY_HEAP_TWIN", "1"),
+    ("VICTORY_CBV_ALIGN", "1"),
 ];
 
 /// Path settings a start keeps from its surroundings; every other
