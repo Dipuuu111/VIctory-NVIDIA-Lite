@@ -212,6 +212,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "iced-x86",
  "larp-core",
  "larp-game",
  "larp-hle",
@@ -222,6 +223,7 @@ dependencies = [
  "memchr",
  "tracing",
  "walkdir",
+ "windows-sys",
 ]
 
 [[package]]
@@ -241,7 +243,13 @@ version = "0.1.0"
 name = "larp-game"
 version = "0.1.0"
 dependencies = [
+ "larp-core",
+ "larp-formats",
+ "larp-loader",
  "memchr",
+ "thiserror",
+ "tracing",
+ "windows-sys",
  "zlib-rs",
 ]
 
@@ -252,6 +260,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
+ "larp-core",
  "larp-formats",
  "larp-pipeline",
  "larp-shader",
@@ -267,6 +276,7 @@ name = "larp-hle"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "larp-core",
  "larp-formats",
  "larp-game",
  "larp-gpu",

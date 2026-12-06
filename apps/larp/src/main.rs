@@ -3,18 +3,25 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+mod advisor;
 mod agility;
 mod census;
 mod copyback;
 mod heap_events;
 mod hooks;
+mod host_name;
+mod hud_virtual;
 mod inspect;
 mod mips;
+mod mods;
+#[cfg(windows)]
+mod nvprofile;
 mod pieces;
 mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod ziplogs;
 
 use std::path::PathBuf;
 
@@ -28,6 +35,9 @@ use clap::{Parser, Subcommand, ValueEnum};
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
+    /// Display language (e.g. en, de, fr, es, pl, pt-BR, tr, zh-CN, zh-TW, auto).
+    #[arg(long, global = true, value_name = "TAG")]
+    lang: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -104,9 +114,10 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
-        console: Console,
+        /// The console model the title sees (device type, memory). Without
+        /// it, the one chosen in the settings menu, else Series X.
+        #[arg(long, value_enum)]
+        console: Option<Console>,
         /// The title's budget for streamed memory (texture levels and
         /// geometry) in MB, in place of the one it sets for the console it
         /// sees: for a card with less memory than that console. Lower
@@ -126,6 +137,23 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Bundle the latest logs and settings into a `.zip` with the Windows
+    /// username stripped out for safe bug reports.
+    ZipLogs,
+    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
+    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
+    #[cfg(windows)]
+    NvProfile {
+        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
+        #[arg(long, value_name = "MB")]
+        mb: Option<u32>,
+        /// Remove the "Larp (shader heap)" profile (requires Administrator).
+        #[arg(long)]
+        remove: bool,
+        /// Extra executable names to include alongside `larp.exe`.
+        #[arg(long = "exe", value_name = "EXE")]
+        exes: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -134,17 +162,19 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
 }
 
 fn main() -> Result<()> {
+    agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
+    larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
             file,
@@ -185,8 +215,43 @@ fn main() -> Result<()> {
             stream_budget,
             card_budget,
             title_args,
-        } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
+        } => {
+            // The start options chosen in the settings menu, where the
+            // environment and the command line leave them.
+            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            if execute {
+                // Before anything that can pull a mod in (see `host_name::apply`).
+                let host = host_name::apply();
+                advisor::check();
+                mods::load_all(host);
+            }
+            run::run(
+                &exe,
+                unimplemented,
+                strict,
+                execute,
+                console,
+                stream_budget,
+                card_budget,
+                &title_args,
+            )
+        }
         Command::Config => show_config(),
+        Command::ZipLogs => ziplogs::run(),
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, exes } => {
+            let own = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            let names = nvprofile::exe_names(own.as_deref(), &exes);
+            if remove {
+                nvprofile::remove()
+            } else if let Some(mb) = mb {
+                nvprofile::install(mb, &names)
+            } else {
+                nvprofile::status(&names)
+            }
+        }
     }
 }
 
@@ -197,6 +262,9 @@ fn show_config() -> Result<()> {
         Some(p) => format!("{}  (does not exist)", p.display()),
         None => "(not set)".to_owned(),
     };
+    let tag = larp_core::i18n::language();
+    let lang_name = larp_core::i18n::language_name(tag).unwrap_or(tag);
+    println!("language    : {tag} ({lang_name})");
     println!("game_dir    : {game}");
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
