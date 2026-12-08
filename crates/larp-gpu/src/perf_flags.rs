@@ -58,4 +58,14 @@ pub(crate) fn opt_coalesce_held() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_fed_gpu_upload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_FED_GPU_UPLOAD",
+        "direct CPU-to-VRAM GPU_UPLOAD heap for fed graphics heap",
+    )
+}
+
 

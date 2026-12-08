@@ -199,8 +199,21 @@ struct Heap {
     /// Title memory `[start, end)`: the heap's title buffer.
     start: usize,
     end: usize,
+    /// Persistent CPU-mapped VRAM pointer when backed by `GPU_UPLOAD` (0 = use copy queue).
+    mapped: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     shadow: Arc<Shadow>,
+}
+
+static DIRECT_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// Flushes x86-64 write-combining buffers if any direct `GPU_UPLOAD` writes
+/// occurred since the last submission.
+#[inline]
+pub(crate) fn flush_wc() {
+    if DIRECT_DIRTY.swap(false, Ordering::AcqRel) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
 }
 
 /// What the feed holds, under one lock: an announcement takes its bytes and
@@ -325,7 +338,22 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(&mut self, start: usize, from: usize, to: usize, mapped: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        if mapped != 0 {
+            let dst = (mapped + (from - start)) as *mut u8;
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[from - start..to - start];
+                take(from, beside.as_mut_ptr(), to - from);
+                // SAFETY: `dst` is persistently mapped GPU_UPLOAD VRAM for the fed heap.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
+                DIRECT_DIRTY.store(true, Ordering::Release);
+                return Ok(());
+            }
+            take(from, dst, to - from);
+            DIRECT_DIRTY.store(true, Ordering::Release);
+            return Ok(());
+        }
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -363,9 +391,10 @@ fn no_upload_memory() {
 /// what was made is dropped with the lock let go. False if no upload memory
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
-pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+pub(crate) fn fill(shadow: &Arc<Shadow>, mapped: *mut u8) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    let mapped = mapped as usize;
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -378,7 +407,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        if let Err(want) = feed.queue(start, start, end, mapped, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -403,7 +432,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap { start, end, mapped, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -507,14 +536,14 @@ pub fn written(address: usize, len: usize, event: Event) {
             count(DROPPED + 1, len as u64);
             return;
         };
-        let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        let (start, mapped, from, to) = (heap.start, heap.mapped, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+                match feed.queue(start, a, b, mapped, &mut made) {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
