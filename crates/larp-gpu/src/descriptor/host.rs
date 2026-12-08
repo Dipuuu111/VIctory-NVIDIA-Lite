@@ -1394,6 +1394,45 @@ impl HostHeap {
         }
     }
 
+    /// Batched [`HostHeap::release`]: acquires `self.next` once for all ranges.
+    pub(crate) fn release_batch(&self, ranges: &[(u32, u32)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut given_total = 0u32;
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            for &(first, n) in ranges {
+                let Some(at) = first.checked_sub(self.dynamic_base) else {
+                    continue;
+                };
+                let end = (at + n).min(self.dynamic) as usize;
+                if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                    given_total += slots.iter().filter(|taken| **taken).count() as u32;
+                    slots.fill(false);
+                }
+            }
+        }
+        if given_total != 0 {
+            self.free.fetch_add(given_total, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        for &(first, n) in ranges {
+            let Some(at) = first.checked_sub(self.dynamic_base) else {
+                continue;
+            };
+            let end = (at + n).min(self.dynamic) as usize;
+            let from = (self.dynamic_base + at) as usize;
+            let to = from + end.saturating_sub(at as usize);
+            for slot in self.kept.get(from..to).into_iter().flatten() {
+                let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(old) = old {
+                    crate::host::retire(old);
+                }
+            }
+        }
+    }
+
     /// Why slot `index` reads nothing although made from a placed texture
     /// view or a buffer view, or that its buffer view is structured and
     /// read raw (`crate::nullviews`; 0: it does not, or holds no such view).

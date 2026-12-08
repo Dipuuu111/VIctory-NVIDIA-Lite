@@ -5492,7 +5492,9 @@ fn lander() {
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
             }
-            std::mem::take(&mut line.landed)
+            let n = line.landed.len();
+            let take = n.div_ceil(2);
+            line.landed.split_off(n - take)
         };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
         for (at, lists, order) in landed {
@@ -5530,8 +5532,13 @@ fn late_threads() {
             tracing::warn!(error = %e, "submissions: no thread to look at what queues hold once flights land");
         }
         // Without it landed lists would never come back for reuse.
-        if let Err(e) = std::thread::Builder::new().name("larp-land".into()).spawn(lander) {
-            fail(format_args!("no thread to reset the lists of landed submissions: {e}"));
+        for idx in 0..2 {
+            let res = std::thread::Builder::new().name(format!("larp-land-{idx}")).spawn(lander);
+            if idx == 0
+                && let Err(e) = res
+            {
+                fail(format_args!("no thread to reset the lists of landed submissions: {e}"));
+            }
         }
         tracing::debug!("submissions: sent to the card without a wait for each, landed by a thread of their own");
         // Without it nothing would ever land.
@@ -6371,14 +6378,19 @@ impl Host {
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
+        let mut dropped_leases = Vec::new();
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
+            // Those whose submission has finished give their allocators back
+            // (dropped outside SMALL_LISTS so allocator.Reset() does not hold the lock).
             for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
+                if let Some(l) = lease.take() {
+                    dropped_leases.push(l);
+                }
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
+        drop(dropped_leases);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::DIRECT)?,
@@ -6444,7 +6456,7 @@ impl Host {
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
-    fn small_and_heap_send(&self, number: u64) {
+    fn small_and_heap_send(&self, number: u64, inline: bool) -> Option<ID3D12CommandList> {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let (pieces, owned, up, heap) = {
             let _t = crate::submitzones::sub(crate::submitzones::Place::SmallTake);
@@ -6464,6 +6476,7 @@ impl Host {
             };
             (pieces, owned, up, heap)
         };
+        let mut inline_cmd: Option<ID3D12CommandList> = None;
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
@@ -6471,7 +6484,9 @@ impl Host {
                     let _t = crate::submitzones::sub(crate::submitzones::Place::SparseSend);
                     crate::sparse::send(self);
                 }
-                self.copies_behind_tiles();
+                if !inline {
+                    self.copies_behind_tiles();
+                }
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
@@ -6508,7 +6523,11 @@ impl Host {
             }
             {
                 let _t = crate::submitzones::sub(crate::submitzones::Place::SmallCopyQ);
-                self.copy_send_refs(number, &copies);
+                if inline {
+                    inline_cmd = self.copy_send_inline(number, &copies);
+                } else {
+                    self.copy_send_refs(number, &copies);
+                }
             }
             drop(copies);
             if !pieces.is_empty() {
@@ -6540,7 +6559,7 @@ impl Host {
             }
         }
         if owned.is_empty() {
-            return;
+            return inline_cmd;
         }
         let _t_rb = crate::submitzones::sub(crate::submitzones::Place::SmallReadback);
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
@@ -6590,6 +6609,114 @@ impl Host {
             retire_release(retired_bytes, retired_up);
         }
         keep_small(number, (lease, list), held);
+        inline_cmd
+    }
+
+    /// Records `copies` onto a `DIRECT` command list (`small_list`) with
+    /// enhanced barriers and returns it closed so `Host::submit` can prepend it
+    /// to the same `GRAPHICS.ExecuteCommandLists` batch (eliminating separate
+    /// `copy_queue.ExecuteCommandLists` + `copy_queue.Signal` + `GRAPHICS.Wait`).
+    /// Falls back to `copy_send_refs` and returns `None` if `list7` is unavailable.
+    fn copy_send_inline(&self, number: u64, copies: &[CopyRef<'_>]) -> Option<ID3D12CommandList> {
+        let _zone = larp_tracy::zone!("copy_send_inline");
+        if copies.is_empty() {
+            return None;
+        }
+        let mut runs = copy_runs(copies);
+        if runs.is_empty() {
+            return None;
+        }
+        let Some((lease, list)) = self.small_list() else {
+            self.copy_send_refs(number, copies);
+            return None;
+        };
+        let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
+            let _ = unsafe { list.Close() };
+            keep_small(number, (lease, list), Vec::new());
+            self.copy_send_refs(number, copies);
+            return None;
+        };
+        let between = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
+        };
+        let between_group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &between },
+        };
+        let after = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        };
+        let after_group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &after },
+        };
+        let mut local = [0u64; 2 * COPY_CLASSES];
+        // SAFETY: `list` is an open DIRECT list on this thread's allocator;
+        // buffers stay live until `number` finishes; enhanced barriers order
+        // overlapping runs and flush COPY_DEST writes to subsequent graphics work.
+        let closed = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<ID3D12CommandList> {
+                for (r_idx, run) in runs.iter_mut().enumerate() {
+                    if r_idx > 0 {
+                        list7.Barrier(&[between_group]);
+                    }
+                    if run.len() > 2 {
+                        run.sort_unstable_by_key(|&i| {
+                            let c = &copies[i];
+                            (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at)
+                        });
+                    }
+                    let mut i = 0;
+                    while i < run.len() {
+                        let first = &copies[run[i]];
+                        let mut len = first.len;
+                        let to_raw = first.to.as_raw();
+                        let from_raw = first.from.as_raw();
+                        while i + 1 < run.len() {
+                            let next = &copies[run[i + 1]];
+                            if next.class as usize == first.class as usize
+                                && next.to.as_raw() == to_raw
+                                && next.from.as_raw() == from_raw
+                                && first.at + len == next.at
+                                && first.offset + len == next.offset
+                            {
+                                len += next.len;
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        list.CopyBufferRegion(first.to, first.at, first.from, first.offset, len);
+                        local[2 * first.class as usize] += 1;
+                        local[2 * first.class as usize + 1] += len;
+                        i += 1;
+                    }
+                }
+                list7.Barrier(&[after_group]);
+                list.Close()?;
+                list.cast()
+            })
+        };
+        let cmd = match closed {
+            Ok(cmd) => cmd,
+            Err(e) => fail(format_args!("inline copies could not be recorded ({e})")),
+        };
+        keep_small(number, (lease, list), Vec::new());
+        for (idx, val) in local.into_iter().enumerate() {
+            if val != 0 {
+                COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+            }
+        }
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+        Some(cmd)
     }
 
     fn small_send(&self, number: u64) {
@@ -9508,9 +9635,17 @@ impl Host {
         crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
+        static COMPUTE_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if queue == crate::queues::COMPUTE {
+            COMPUTE_USED.store(true, Ordering::Relaxed);
+        }
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
-        if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission);
+        let inline_copy = if crate::perf_flags::opt_copy_batch() {
+            let can_inline = late
+                && queue == crate::queues::GRAPHICS
+                && !COMPUTE_USED.load(Ordering::Relaxed)
+                && crate::perf_flags::opt_inline_copy();
+            self.small_and_heap_send(this_submission, can_inline)
         } else {
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission);
@@ -9521,7 +9656,8 @@ impl Host {
             if crate::heapfeed::queued() {
                 crate::heapfeed::send(self, this_submission);
             }
-        }
+            None
+        };
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -9531,6 +9667,12 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown);
+        if let Some(copy_cmd) = inline_copy {
+            lists.insert(0, Some(copy_cmd));
+            for end in &mut ends {
+                *end += 1;
+            }
+        }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
