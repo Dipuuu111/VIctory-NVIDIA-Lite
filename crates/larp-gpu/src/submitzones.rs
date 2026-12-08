@@ -44,14 +44,24 @@ pub(crate) enum Place {
     Signal = 23,
     Wait = 24,
     FrameWait = 25,
+    SmallTake = 26,
+    SmallCopyQ = 27,
+    SmallReadback = 28,
+    SparseSend = 29,
+    LandState = 30,
+    LandUploads = 31,
+    LandHostClear = 32,
+    LandAllocReset = 33,
 }
 
-const NUM_PLACES: usize = 26;
+const NUM_PLACES: usize = 34;
 const NAMES: [&str; NUM_PLACES] = [
     "Lock", "Plan", "Blocked", "Sweep", "Begin", "AskOnce", "Steps", "Preludes",
     "Flush", "Snapshots", "PiecesSend", "TextureSend", "SmallSend", "CardBefore",
     "Execute", "After", "Sync", "Queue", "Join", "Most", "Land", "Release",
     "Present", "Signal", "Wait", "FrameWait",
+    "SmallTake", "SmallCopyQ", "SmallReadback", "SparseSend",
+    "LandState", "LandUploads", "LandHostClear", "LandAllocReset",
 ];
 
 static PROFILE_US: [AtomicU64; NUM_PLACES] = [const { AtomicU64::new(0) }; NUM_PLACES];
@@ -135,7 +145,35 @@ fn of(place: Place) -> Zone {
         Place::Signal => at!("the title's queue Signal"),
         Place::Wait => at!("the title's queue Wait"),
         Place::FrameWait => at!("frame event wait"),
+        Place::SmallTake => at!("small_send: take"),
+        Place::SmallCopyQ => at!("small_send: copy queue"),
+        Place::SmallReadback => at!("small_send: readback graphics"),
+        Place::SparseSend => at!("small_send: sparse tiles"),
+        Place::LandState => at!("land: state clear"),
+        Place::LandUploads => at!("land: drop uploads"),
+        Place::LandHostClear => at!("land: host clear"),
+        Place::LandAllocReset => at!("land: allocator reset"),
     })
+}
+
+/// Lightweight sub-stage timer active only when `LARP_SUBMIT_PROFILE=1`.
+/// Does not touch Tracy or outer stage stacks.
+#[must_use]
+pub(crate) struct SubTimer(Option<(usize, Instant)>);
+
+#[inline]
+pub(crate) fn sub(place: Place) -> SubTimer {
+    if profile_on() {
+        SubTimer(Some((place as usize, Instant::now())))
+    } else {
+        SubTimer(None)
+    }
+}
+
+impl Drop for SubTimer {
+    fn drop(&mut self) {
+        prof_finish(self.0.take());
+    }
 }
 
 /// A place's zone and the stage it interrupts, until the guard goes.

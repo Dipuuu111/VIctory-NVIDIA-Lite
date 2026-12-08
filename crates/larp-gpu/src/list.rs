@@ -333,10 +333,16 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
-                state.clear();
+                {
+                    let _t = crate::submitzones::sub(crate::submitzones::Place::LandState);
+                    state.clear();
+                }
                 states.push(state);
             }
-            drop(_uploads);
+            {
+                let _t = crate::submitzones::sub(crate::submitzones::Place::LandUploads);
+                drop(_uploads);
+            }
             if !ran.contains(&i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);

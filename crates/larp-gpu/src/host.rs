@@ -6446,24 +6446,31 @@ impl Host {
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
-        let pieces = crate::pieces::take();
-        let owned_all = if crate::shadow::owned_sends_waiting() {
-            crate::shadow::owned_sends(number)
-        } else {
-            Vec::new()
-        };
-        let (owned, up): (Vec<_>, Vec<_>) = owned_all
-            .into_iter()
-            .partition(|send| send.copy.readback().is_some());
-        let heap = if crate::heapfeed::queued() {
-            crate::heapfeed::take_for_send(number)
-        } else {
-            None
+        let (pieces, owned, up, heap) = {
+            let _t = crate::submitzones::sub(crate::submitzones::Place::SmallTake);
+            let pieces = crate::pieces::take();
+            let owned_all = if crate::shadow::owned_sends_waiting() {
+                crate::shadow::owned_sends(number)
+            } else {
+                Vec::new()
+            };
+            let (owned, up): (Vec<_>, Vec<_>) = owned_all
+                .into_iter()
+                .partition(|send| send.copy.readback().is_some());
+            let heap = if crate::heapfeed::queued() {
+                crate::heapfeed::take_for_send(number)
+            } else {
+                None
+            };
+            (pieces, owned, up, heap)
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
-                crate::sparse::send(self);
+                {
+                    let _t = crate::submitzones::sub(crate::submitzones::Place::SparseSend);
+                    crate::sparse::send(self);
+                }
                 self.copies_behind_tiles();
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
@@ -6499,7 +6506,10 @@ impl Host {
                     });
                 }
             }
-            self.copy_send_refs(number, &copies);
+            {
+                let _t = crate::submitzones::sub(crate::submitzones::Place::SmallCopyQ);
+                self.copy_send_refs(number, &copies);
+            }
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -6532,6 +6542,7 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        let _t_rb = crate::submitzones::sub(crate::submitzones::Place::SmallReadback);
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
                 .iter()
@@ -9514,7 +9525,10 @@ impl Host {
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
-        crate::sparse::send(self);
+        {
+            let _t = crate::submitzones::sub(crate::submitzones::Place::SparseSend);
+            crate::sparse::send(self);
+        }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
@@ -10194,8 +10208,13 @@ impl HostList {
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
-        self.clear();
-        *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
+        {
+            let _t = crate::submitzones::sub(crate::submitzones::Place::LandHostClear);
+            self.clear();
+        }
+        let old = std::mem::take(&mut *self.leases.lock().unwrap_or_else(|e| e.into_inner()));
+        let _t = crate::submitzones::sub(crate::submitzones::Place::LandAllocReset);
+        drop(old);
     }
 
     /// Whether the list was given back ([`HostList::release`]) and not
