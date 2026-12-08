@@ -327,8 +327,10 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if crate::perf_flags::opt_list_reuse() {
+        let fast_clear = crate::perf_flags::opt_fast_host_clear();
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
+        let mut drop_hosts = Vec::new();
         let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
@@ -346,11 +348,17 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             if !ran.contains(&i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+                if fast_clear {
+                    drop_hosts.push(host);
+                }
                 continue;
             }
             if projected >= IDLE_MOST.0 {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                if fast_clear {
+                    drop_hosts.push(host);
+                }
                 continue;
             }
             host.release();
@@ -359,26 +367,44 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             projected += 1;
         }
         if !states.is_empty() {
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            for state in states {
-                if spare.len() < IDLE_MOST.0 {
-                    spare.push(state);
-                } else {
-                    break;
+            let mut overflow_states = Vec::new();
+            {
+                let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+                for state in states {
+                    if spare.len() < IDLE_MOST.0 {
+                        spare.push(state);
+                    } else if fast_clear {
+                        overflow_states.push(state);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            drop(overflow_states);
+        }
+        if !to_idle.is_empty() {
+            {
+                let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                for (host, bytes) in to_idle {
+                    if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                        idle.0.push(Idle(host, bytes));
+                        idle.1 += bytes;
+                    } else {
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                        if fast_clear {
+                            drop_hosts.push(host);
+                        }
+                    }
                 }
             }
         }
-        if !to_idle.is_empty() {
-            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-            for (host, bytes) in to_idle {
-                if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-                    idle.0.push(Idle(host, bytes));
-                    idle.1 += bytes;
-                } else {
-                    #[cfg(feature = "diagnostics")]
-                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-                }
-            }
+        if !drop_hosts.is_empty() {
+            #[allow(dead_code)]
+            struct SendHostLists(Vec<crate::host::HostList>);
+            // SAFETY: D3D12 COM Release() is free-threaded; these lists have landed.
+            unsafe impl Send for SendHostLists {}
+            crate::host::reap_now(0, SendHostLists(drop_hosts));
         }
         return;
     }

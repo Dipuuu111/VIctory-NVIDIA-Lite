@@ -75,7 +75,34 @@ struct Waiting {
     stamp: u64,
 }
 
-static QUEUE: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
+struct QueueState {
+    q: VecDeque<Waiting>,
+    /// Number of leading entries in `q` that already have `stamp != 0`.
+    stamped: usize,
+}
+
+impl QueueState {
+    const fn new() -> Self {
+        Self { q: VecDeque::new(), stamped: 0 }
+    }
+
+    fn sync_watermarks(&self) {
+        Q_LEN.store(self.q.len(), std::sync::atomic::Ordering::Release);
+        let next_unstamped = self.q.get(self.stamped).map_or(u64::MAX, |w| w.frame);
+        NEXT_UNSTAMPED_FRAME.store(next_unstamped, std::sync::atomic::Ordering::Release);
+        let front_stamp = self
+            .q
+            .front()
+            .filter(|w| w.stamp != 0)
+            .map_or(u64::MAX, |w| w.stamp);
+        FRONT_STAMP.store(front_stamp, std::sync::atomic::Ordering::Release);
+    }
+}
+
+static QUEUE: Mutex<QueueState> = Mutex::new(QueueState::new());
+static Q_LEN: AtomicUsize = AtomicUsize::new(0);
+static NEXT_UNSTAMPED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static FRONT_STAMP: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -131,9 +158,10 @@ pub fn defer(slot: u64) {
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let frame = crate::frame::current();
     {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(Waiting { slot, frame, stamp: 0 });
-        MOST.fetch_max(q.len() as u64, Relaxed);
+        let mut state = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        state.q.push_back(Waiting { slot, frame, stamp: 0 });
+        MOST.fetch_max(state.q.len() as u64, Relaxed);
+        state.sync_watermarks();
     }
     send();
 }
@@ -147,17 +175,36 @@ pub(crate) fn send() {
     if push == 0 {
         return;
     }
+    let fast = crate::perf_flags::opt_fast_slotfree();
+    if fast && Q_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let frame = crate::frame::current();
     let (started, finished) = (crate::host::started(), crate::host::finished());
+    if fast {
+        let len = Q_LEN.load(std::sync::atomic::Ordering::Acquire);
+        if len == 0 {
+            return;
+        }
+        let can_stamp = frame >= NEXT_UNSTAMPED_FRAME.load(std::sync::atomic::Ordering::Acquire).saturating_add(FRAMES);
+        let can_pop = len > LIMIT || finished >= FRONT_STAMP.load(std::sync::atomic::Ordering::Acquire);
+        if !can_stamp && !can_pop {
+            return;
+        }
+    }
     let mut ready = Vec::new();
     let mut early = 0u64;
     {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.is_empty() {
+        let mut state = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.q.is_empty() {
+            state.stamped = 0;
+            state.sync_watermarks();
             return;
         }
         // Oldest first, so the frames and the stamps rise along the queue.
-        for w in q.iter_mut() {
+        let start = if fast { state.stamped.min(state.q.len()) } else { 0 };
+        let mut newly_stamped = 0usize;
+        for w in state.q.range_mut(start..) {
             if w.stamp != 0 {
                 continue;
             }
@@ -165,17 +212,28 @@ pub(crate) fn send() {
                 break;
             }
             w.stamp = started.max(1);
+            newly_stamped += 1;
         }
-        while let Some(w) = q.front() {
-            let over = q.len() > LIMIT;
+        if fast {
+            state.stamped = (start + newly_stamped).min(state.q.len());
+        } else {
+            state.stamped = state.q.iter().take_while(|w| w.stamp != 0).count();
+        }
+        while let Some(w) = state.q.front() {
+            let over = state.q.len() > LIMIT;
             if !over && (w.stamp == 0 || finished < w.stamp) {
                 break;
             }
+            let was_stamped = w.stamp != 0;
             early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
             FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
             ready.push(w.slot);
-            q.pop_front();
+            state.q.pop_front();
+            if was_stamped {
+                state.stamped = state.stamped.saturating_sub(1);
+            }
         }
+        state.sync_watermarks();
     }
     if early > 0 {
         FRAME[EARLY].fetch_add(early, Relaxed);
@@ -267,7 +325,7 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64);
-        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).q.len();
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \

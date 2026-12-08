@@ -98,4 +98,24 @@ pub(crate) fn opt_skip_single_queue_touch() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_fast_slotfree() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_FAST_SLOTFREE",
+        "lock-free watermark early-exit and O(1) cursor stamping in slotfree::send",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_fast_host_clear() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_FAST_HOST_CLEAR",
+        "reaper-offloaded HostList::clear COM drops, skipped empty locks, and unlocked recycle overflow",
+    )
+}
+
 

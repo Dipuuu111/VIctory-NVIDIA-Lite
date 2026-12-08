@@ -56,9 +56,13 @@ pub(crate) enum Place {
     CopyListOpen = 35,
     CopyEmit = 36,
     CopyExec = 37,
+    BeginSlotFree = 38,
+    BeginObjectSend = 39,
+    PreludeCardFills = 40,
+    PreludeCopyback = 41,
 }
 
-const NUM_PLACES: usize = 38;
+const NUM_PLACES: usize = 42;
 const NAMES: [&str; NUM_PLACES] = [
     "Lock", "Plan", "Blocked", "Sweep", "Begin", "AskOnce", "Steps", "Preludes",
     "Flush", "Snapshots", "PiecesSend", "TextureSend", "SmallSend", "CardBefore",
@@ -67,6 +71,7 @@ const NAMES: [&str; NUM_PLACES] = [
     "SmallTake", "SmallCopyQ", "SmallReadback", "SparseSend",
     "LandState", "LandUploads", "LandHostClear", "LandAllocReset",
     "CopyRuns", "CopyListOpen", "CopyEmit", "CopyExec",
+    "BeginSlotFree", "BeginObjectSend", "PreludeCardFills", "PreludeCopyback",
 ];
 
 static PROFILE_US: [AtomicU64; NUM_PLACES] = [const { AtomicU64::new(0) }; NUM_PLACES];
@@ -162,6 +167,10 @@ fn of(place: Place) -> Zone {
         Place::CopyListOpen => at!("copy_send: copy_list open"),
         Place::CopyEmit => at!("copy_send: emit & close"),
         Place::CopyExec => at!("copy_send: ExecuteCommandLists"),
+        Place::BeginSlotFree => at!("begin: slotfree::send"),
+        Place::BeginObjectSend => at!("begin: object_send"),
+        Place::PreludeCardFills => at!("preludes: card_fills"),
+        Place::PreludeCopyback => at!("preludes: copyback::behind"),
     })
 }
 

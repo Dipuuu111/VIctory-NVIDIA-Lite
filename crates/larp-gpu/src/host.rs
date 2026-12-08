@@ -3539,10 +3539,21 @@ impl Deferred {
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
+        let reap_bytes = (*upload_bytes).min(usize::MAX as u64) as usize;
         copies.reuse();
-        uploads.reuse();
+        if crate::perf_flags::opt_fast_host_clear() && (!uploads.is_empty() || !kept.is_empty()) {
+            #[allow(dead_code)]
+            struct DeferredDrops(Vec<ID3D12Resource>, Vec<windows::core::IUnknown>);
+            // SAFETY: D3D12 COM Release() is free-threaded; the list's last submission has finished.
+            unsafe impl Send for DeferredDrops {}
+            let u = std::mem::take(uploads);
+            let k = std::mem::take(kept);
+            reap_now(reap_bytes, DeferredDrops(u, k));
+        } else {
+            uploads.reuse();
+            kept.reuse();
+        }
         *upload_bytes = 0;
-        kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
         held.reuse();
@@ -9266,7 +9277,10 @@ impl Host {
         // lists that may read them run.
         crate::descriptor::make_waiting();
         // The title's freed view slots whose lists have finished go back to its pool.
-        crate::slotfree::send();
+        {
+            let _t = crate::submitzones::sub(crate::submitzones::Place::BeginSlotFree);
+            crate::slotfree::send();
+        }
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
@@ -9298,7 +9312,10 @@ impl Host {
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
-        self.object_send(this_submission);
+        {
+            let _t = crate::submitzones::sub(crate::submitzones::Place::BeginObjectSend);
+            self.object_send(this_submission);
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -9442,8 +9459,11 @@ impl Host {
             {
                 lists.push(Some(sync));
             }
-            if let Some(prelude) = list.prelude(&mut noted) {
-                lists.push(Some(prelude));
+            {
+                let _t = crate::submitzones::sub(crate::submitzones::Place::PreludeCardFills);
+                if let Some(prelude) = list.prelude(&mut noted) {
+                    lists.push(Some(prelude));
+                }
             }
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
@@ -9476,6 +9496,7 @@ impl Host {
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
+            let _t = crate::submitzones::sub(crate::submitzones::Place::PreludeCopyback);
             if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
                 lists.push(Some(behind));
             }
@@ -10312,8 +10333,10 @@ impl HostList {
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.has_away.store(false, Ordering::Relaxed);
+        if !crate::perf_flags::opt_fast_host_clear() || self.has_away.swap(false, Ordering::Relaxed) {
+            self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.has_away.store(false, Ordering::Relaxed);
+        }
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
