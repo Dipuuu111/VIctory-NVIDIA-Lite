@@ -52,9 +52,13 @@ pub(crate) enum Place {
     LandUploads = 31,
     LandHostClear = 32,
     LandAllocReset = 33,
+    CopyRuns = 34,
+    CopyListOpen = 35,
+    CopyEmit = 36,
+    CopyExec = 37,
 }
 
-const NUM_PLACES: usize = 34;
+const NUM_PLACES: usize = 38;
 const NAMES: [&str; NUM_PLACES] = [
     "Lock", "Plan", "Blocked", "Sweep", "Begin", "AskOnce", "Steps", "Preludes",
     "Flush", "Snapshots", "PiecesSend", "TextureSend", "SmallSend", "CardBefore",
@@ -62,6 +66,7 @@ const NAMES: [&str; NUM_PLACES] = [
     "Present", "Signal", "Wait", "FrameWait",
     "SmallTake", "SmallCopyQ", "SmallReadback", "SparseSend",
     "LandState", "LandUploads", "LandHostClear", "LandAllocReset",
+    "CopyRuns", "CopyListOpen", "CopyEmit", "CopyExec",
 ];
 
 static PROFILE_US: [AtomicU64; NUM_PLACES] = [const { AtomicU64::new(0) }; NUM_PLACES];
@@ -153,6 +158,10 @@ fn of(place: Place) -> Zone {
         Place::LandUploads => at!("land: drop uploads"),
         Place::LandHostClear => at!("land: host clear"),
         Place::LandAllocReset => at!("land: allocator reset"),
+        Place::CopyRuns => at!("copy_send: copy_runs"),
+        Place::CopyListOpen => at!("copy_send: copy_list open"),
+        Place::CopyEmit => at!("copy_send: emit & close"),
+        Place::CopyExec => at!("copy_send: ExecuteCommandLists"),
     })
 }
 

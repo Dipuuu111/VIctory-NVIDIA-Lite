@@ -58,12 +58,4 @@ pub(crate) fn opt_coalesce_held() -> bool {
     )
 }
 
-#[inline]
-pub(crate) fn opt_inline_copy() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "LARP_OPT_INLINE_COPY",
-        "inline small/heap copies into graphics ExecuteCommandLists when single-queue",
-    )
-}
+
