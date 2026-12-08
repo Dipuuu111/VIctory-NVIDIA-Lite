@@ -1805,25 +1805,42 @@ impl Shadow {
     /// console, and it is not zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
-            if buffer.is_none() {
-                crate::poolheap::refused();
+        let is_taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = if is_taken {
+            crate::copyback::readbacks::of(start as usize, len as usize)
+        } else {
+            None
+        };
+        let mut upload_mapped = 0usize;
+        let buffer = if is_taken
+            && readback.is_none()
+            && crate::perf_flags::opt_taken_gpu_upload()
+            && let Some((b, ptr)) = host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+        {
+            upload_mapped = ptr as usize;
+            b
+        } else {
+            let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
+                let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
+                if buffer.is_none() {
+                    crate::poolheap::refused();
+                }
+                buffer
+            });
+            match pooled {
+                Some(buffer) => buffer,
+                None => host()?.owned_title_buffer(size, None)?,
             }
-            buffer
-        });
-        let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.upload_mapped = upload_mapped;
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.taken = is_taken;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -1832,7 +1849,7 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
+            shadow.readback = readback;
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -3693,6 +3710,21 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 into.fill(0);
             }
             crate::bufobj::sent(object, sent_why, into);
+        }
+        crate::heapfeed::mark_wc_dirty();
+        return;
+    }
+    if shadow.upload_mapped != 0 && shadow.uploaded.is_none() && shadow.readback.is_none() {
+        let len = shadow.len as usize;
+        // SAFETY: `upload_mapped` is persistently mapped GPU_UPLOAD VRAM of at least `len` bytes.
+        let into = unsafe { std::slice::from_raw_parts_mut(shadow.upload_mapped as *mut u8, len) };
+        if !crate::host::read_title(shadow.start as *const u8, into) {
+            into.fill(0);
+        }
+        if !matches!(why, Upload::Readback) {
+            let i = why as usize * 2;
+            OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+            OWNED_UPLOADS[i + 1].fetch_add(shadow.len, Ordering::Relaxed);
         }
         crate::heapfeed::mark_wc_dirty();
         return;

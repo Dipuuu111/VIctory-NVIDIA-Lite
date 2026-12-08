@@ -9580,7 +9580,15 @@ impl Host {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        let touch = late.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
+        static COMPUTE_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if queue == crate::queues::COMPUTE {
+            COMPUTE_USED.store(true, Ordering::Relaxed);
+        }
+        let need_touch = late
+            && (queue == crate::queues::COMPUTE
+                || COMPUTE_USED.load(Ordering::Relaxed)
+                || !crate::perf_flags::opt_skip_single_queue_touch());
+        let touch = need_touch.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
         if let Some(t) = &touch {
             if queue == crate::queues::GRAPHICS {
                 self.graphics_lists(t, floor);

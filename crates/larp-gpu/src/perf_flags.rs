@@ -78,4 +78,24 @@ pub(crate) fn opt_bufobj_gpu_upload() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_taken_gpu_upload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_TAKEN_GPU_UPLOAD",
+        "direct CPU-to-VRAM GPU_UPLOAD heap for non-readback taken buffers",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_skip_single_queue_touch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_SKIP_SINGLE_QUEUE_TOUCH",
+        "skip cross-queue Touch::of tracking while compute queue is unused",
+    )
+}
+
 
