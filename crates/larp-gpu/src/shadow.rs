@@ -59,6 +59,9 @@ pub(crate) struct Shadow {
     /// ([`Shadow::host_shape`]).
     host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
     data: *mut u8,
+    /// Persistent CPU-mapped VRAM pointer for write-only direct `GPU_UPLOAD`
+    /// buffer objects (0 when backed by `DEFAULT` + copy-queue staging).
+    upload_mapped: usize,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
@@ -1736,6 +1739,7 @@ impl Shadow {
             buffer,
             host_shape: std::sync::OnceLock::new(),
             data,
+            upload_mapped: 0,
             gpu,
             start,
             len,
@@ -1987,11 +1991,20 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let host = host()?;
+        let (buffer, upload_mapped) = if crate::perf_flags::opt_bufobj_gpu_upload()
+            && let Some((b, ptr)) = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+        {
+            (b, ptr as usize)
+        } else {
+            let b = host.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+            (b, 0)
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.upload_mapped = upload_mapped;
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
@@ -3655,6 +3668,35 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if shadow.upload_mapped != 0
+        && let Some(object) = &shadow.uploaded
+    {
+        let len = shadow.len as usize;
+        // SAFETY: `upload_mapped` is persistently mapped GPU_UPLOAD VRAM of at least `len` bytes.
+        let into = unsafe { std::slice::from_raw_parts_mut(shadow.upload_mapped as *mut u8, len) };
+        let sent_why = match why {
+            Upload::First => crate::bufobj::Sent::First,
+            Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            let mut beside = vec![0u8; len];
+            if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                beside.fill(0);
+            }
+            into.copy_from_slice(&beside);
+            crate::bufobj::sent(object, sent_why, &beside);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            if !crate::host::read_title(shadow.start as *const u8, into) {
+                into.fill(0);
+            }
+            crate::bufobj::sent(object, sent_why, into);
+        }
+        crate::heapfeed::mark_wc_dirty();
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());

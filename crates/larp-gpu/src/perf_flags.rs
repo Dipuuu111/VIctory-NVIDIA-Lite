@@ -68,4 +68,14 @@ pub(crate) fn opt_fed_gpu_upload() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_bufobj_gpu_upload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_BUFOBJ_GPU_UPLOAD",
+        "direct CPU-to-VRAM GPU_UPLOAD heap for uploaded buffer objects",
+    )
+}
+
 

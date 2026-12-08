@@ -207,6 +207,13 @@ struct Heap {
 
 static DIRECT_DIRTY: AtomicBool = AtomicBool::new(false);
 
+/// Marks that a direct CPU-to-VRAM write-combined write occurred and needs
+/// a store fence ahead of the next GPU submission.
+#[inline]
+pub(crate) fn mark_wc_dirty() {
+    DIRECT_DIRTY.store(true, Ordering::Release);
+}
+
 /// Flushes x86-64 write-combining buffers if any direct `GPU_UPLOAD` writes
 /// occurred since the last submission.
 #[inline]
