@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -131,17 +130,20 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
     if path.is_null() {
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
+    // Hint Windows Cache Manager for random-offset archive reads to avoid
+    // speculative sequential read-ahead bloat on 16 GB RAM hosts.
     let handle = super::files::CreateFileW(
         path,
         GENERIC_READ,
         FILE_SHARE_READ,
         std::ptr::null(),
         OPEN_EXISTING,
-        0,
+        FILE_FLAG_RANDOM_ACCESS,
         std::ptr::null_mut(),
     );
     // SAFETY: the title passes a NUL-terminated path.
@@ -950,20 +952,33 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // faults into the guard like the title's own writes.
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
-        let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
-            Some(data)
-        } else { None };
-        return stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                if let Some(data) = &bytes { out.copy_from_slice(data); }
-                else { read_into(request, out)?; }
-                Ok(size)
+        // Layer-owned transient mip buffers have no guard pages, so read
+        // directly from Windows file I/O into the destination with zero
+        // temporary allocation and zero memcpy.
+        if options & MEMORY_SOURCE != 0 || matches!(into, Some(Destination::Buffer(_))) {
+            return stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    read_into(request, out)?;
+                    Ok(size)
+                })
             })
-        })
-        .map(|()| Served::Plain)
-        .map_err(|hr| fail(hr, "copying"));
+            .map(|()| Served::Plain)
+            .map_err(|hr| fail(hr, "copying"));
+        }
+        // Title pages may be guarded: read into a reusable thread-local
+        // scratch buffer so user-mode copy faults cleanly without per-request
+        // heap alloc/zero/free churn.
+        return with_scratch(&SCRATCH_READ, size, |data| {
+            read_into(request, data).map_err(|hr| fail(hr, "reading the plain source"))?;
+            stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    out.copy_from_slice(data);
+                    Ok(size)
+                })
+            })
+            .map(|()| Served::Plain)
+            .map_err(|hr| fail(hr, "copying"))
+        });
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
@@ -974,9 +989,10 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
-                .ok();
+            let n = with_unpacked_source(request, bc, |source| {
+                unpack(request, bc, tables, source, &mut decoded)
+            })
+            .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
         }
         let n = bytes.len().min(size);
@@ -988,15 +1004,16 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
     let mut kept = None;
-    stats::timed(Phase::Write, || {
-        into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
-            if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-            }
-            Ok(n)
+    with_unpacked_source(request, bc, |source| {
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                let n = unpack(request, bc, tables, source, out)?;
+                if let Some(wanted) = &wanted {
+                    kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+                }
+                Ok(n)
+            })
         })
     })?;
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
@@ -1024,17 +1041,66 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
-/// A compressed request's source as the last stage takes it: read, and
-/// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
-    if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+/// Max per-worker scratch buffer kept between DirectStorage requests (4 MiB)
+/// so large one-off reads don't pin RAM on 16 GB hosts.
+const SCRATCH_CAP: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    static SCRATCH_READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SCRATCH_INTERMEDIATE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with a reusable thread-local slice of length `size`, shrinking
+/// back to [`SCRATCH_CAP`] after oversized reads.
+fn with_scratch<R>(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+    size: usize,
+    f: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    slot.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < size {
+            buf.resize(size, 0);
+        }
+        let res = f(&mut buf[..size]);
+        if buf.capacity() > SCRATCH_CAP {
+            buf.truncate(SCRATCH_CAP);
+            buf.shrink_to(SCRATCH_CAP);
+        }
+        res
+    })
+}
+
+/// Runs `f` with a compressed request's source as the last stage takes it:
+/// read into reusable worker scratch (or borrowed from memory), and with zlib
+/// before BCPack (the console's order) inflated into a second scratch buffer.
+fn with_unpacked_source<R>(
+    request: &Request,
+    bc: u8,
+    f: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
+) -> Result<R, HRESULT> {
+    let run_stage = |source: &[u8]| -> Result<R, HRESULT> {
+        if bc != 0 && request.options & ZLIB != 0 {
+            let inter_size = request.intermediate_size as usize;
+            with_scratch(&SCRATCH_INTERMEDIATE, inter_size, |packed| {
+                let n = inflate(source, packed).map_err(|hr| fail(request, hr, "zlib"))?;
+                f(&packed[..n])
+            })
+        } else {
+            f(source)
+        }
+    };
+    let _zone = larp_tracy::zone!("dstorage: read the source");
+    let size = request.source_size as usize;
+    if request.options & MEMORY_SOURCE != 0 {
+        // SAFETY: the title's source holds `size` bytes until completion.
+        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
+        return run_stage(bytes);
     }
-    Ok(source)
+    with_scratch(&SCRATCH_READ, size, |bytes| {
+        read_into(request, bytes).map_err(|hr| fail(request, hr, "reading the source"))?;
+        run_stage(bytes)
+    })
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
@@ -1123,20 +1189,6 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let _zone = larp_tracy::zone!("dstorage: read the source");
-    let size = request.source_size as usize;
-    if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
-    }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
-}
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
