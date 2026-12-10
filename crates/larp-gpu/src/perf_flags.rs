@@ -14,6 +14,17 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
+/// Opt-in flag (defaults to OFF; enable with `<VAR>=1` or `<VAR>=on`).
+#[inline]
+pub(crate) fn env_bool_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = std::env::var_os(var)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
+        tracing::info!(on, "perf: {label} ({var})");
+        on
+    })
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -61,7 +72,7 @@ pub(crate) fn opt_coalesce_held() -> bool {
 #[inline]
 pub(crate) fn opt_fed_gpu_upload() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_bool_opt_in(
         &ON,
         "LARP_OPT_FED_GPU_UPLOAD",
         "direct CPU-to-VRAM GPU_UPLOAD heap for fed graphics heap",
@@ -71,7 +82,7 @@ pub(crate) fn opt_fed_gpu_upload() -> bool {
 #[inline]
 pub(crate) fn opt_bufobj_gpu_upload() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_bool_opt_in(
         &ON,
         "LARP_OPT_BUFOBJ_GPU_UPLOAD",
         "direct CPU-to-VRAM GPU_UPLOAD heap for uploaded buffer objects",
@@ -81,7 +92,7 @@ pub(crate) fn opt_bufobj_gpu_upload() -> bool {
 #[inline]
 pub(crate) fn opt_taken_gpu_upload() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_bool_opt_in(
         &ON,
         "LARP_OPT_TAKEN_GPU_UPLOAD",
         "direct CPU-to-VRAM GPU_UPLOAD heap for non-readback taken buffers",
@@ -91,7 +102,7 @@ pub(crate) fn opt_taken_gpu_upload() -> bool {
 #[inline]
 pub(crate) fn opt_skip_single_queue_touch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_bool_opt_in(
         &ON,
         "LARP_OPT_SKIP_SINGLE_QUEUE_TOUCH",
         "skip cross-queue Touch::of tracking while compute queue is unused",
