@@ -16,7 +16,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -38,18 +38,23 @@ macro_rules! host {
 pub(crate) use host;
 
 /// Mounted drives: upper-case letter and host root (UTF-16, no trailing
-/// separator, no NUL).
-static DRIVES: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(Vec::new());
+/// separator, no NUL). Backed by Windows SRWLOCK (`RwLock`) so concurrent
+/// path translations never block each other.
+static DRIVES: RwLock<Vec<(u16, Vec<u16>)>> = RwLock::new(Vec::new());
 
-fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
-    DRIVES.lock().unwrap_or_else(|e| e.into_inner())
+fn drives_read() -> RwLockReadGuard<'static, Vec<(u16, Vec<u16>)>> {
+    DRIVES.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn drives_write() -> RwLockWriteGuard<'static, Vec<(u16, Vec<u16>)>> {
+    DRIVES.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Gives the host folder `root` a drive letter (the same one if it already
 /// has one): the highest letter neither the host nor another mount uses.
 pub fn mount(root: &Path) -> Option<char> {
     let wide = root_wide(root);
-    let mut drives = drives();
+    let mut drives = drives_write();
     if let Some(&(letter, _)) = drives.iter().find(|(_, r)| *r == wide) {
         return char::from_u32(letter.into());
     }
@@ -77,7 +82,7 @@ pub fn mount_at(letter: char, root: &Path) {
     // SAFETY: no arguments.
     let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
     tracing::debug!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive: mounted");
-    let mut drives = drives();
+    let mut drives = drives_write();
     drives.retain(|(l, _)| u32::from(*l) != u32::from(letter));
     drives.push((letter as u16, root_wide(root)));
 }
@@ -150,7 +155,7 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     }
     let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
     let letter = u16::from(letter.to_ascii_uppercase());
-    let drives = drives();
+    let drives = drives_read();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
@@ -158,20 +163,25 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         out.push(0);
         return Some(out);
     }
-    let mut out = prefix.to_vec();
+    let needs_sep = !tail.first().is_some_and(|c| SEPARATORS.contains(c));
+    let mut out = Vec::with_capacity(prefix.len() + root.len() + tail.len() + usize::from(needs_sep) + 1);
+    out.extend_from_slice(prefix);
     out.extend_from_slice(root);
     // `X:` and `X:name` are relative to the root.
-    if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
+    if needs_sep {
         out.push(b'\\'.into());
     }
-    let verbatim = !prefix.is_empty();
-    out.extend(tail.iter().map(|&c| {
-        if verbatim && c == u16::from(b'/') {
-            b'\\'.into()
-        } else {
-            c
-        }
-    }));
+    if prefix.is_empty() {
+        out.extend_from_slice(tail);
+    } else {
+        out.extend(tail.iter().map(|&c| {
+            if c == u16::from(b'/') {
+                b'\\'.into()
+            } else {
+                c
+            }
+        }));
+    }
     out.push(0);
     Some(out)
 }
