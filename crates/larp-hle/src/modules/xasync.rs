@@ -10,11 +10,12 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
 
@@ -223,21 +224,22 @@ impl Queue {
         if delay_ms == 0 {
             self.deliver(port, task);
         } else {
-            let queue = self.clone();
-            std::thread::spawn(move || {
-                // (It delivers: the title's monitor callbacks, and an immediate port's task.)
-                super::placement::title_thread();
-                std::thread::sleep(Duration::from_millis(delay_ms.into()));
-                queue.deliver(port, task);
-            });
+            DELAY_SCHEDULER.schedule(delay_ms, self.clone(), port, task);
         }
         S_OK
     }
 
     fn deliver(self: &Arc<Self>, port: u32, task: Task) {
         self.ports[port as usize].submit(task);
-        // Copied out: a monitor may unregister itself.
-        let monitors = lock(&self.monitors).clone();
+        // Fast path: avoid cloning when no monitors are registered (the common case).
+        // When present, copy out because a monitor callback may unregister itself.
+        let monitors = {
+            let guard = lock(&self.monitors);
+            if guard.is_empty() {
+                return;
+            }
+            guard.clone()
+        };
         for (_, context, callback) in monitors {
             // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
             let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
@@ -245,6 +247,112 @@ impl Queue {
         }
     }
 }
+
+
+struct DelayedTask {
+    deadline: Instant,
+    seq: u64,
+    queue: Arc<Queue>,
+    port: u32,
+    task: Task,
+}
+
+impl PartialEq for DelayedTask {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+impl Eq for DelayedTask {}
+
+impl Ord for DelayedTask {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        // Min-heap order: earliest deadline (then lowest seq) pops first.
+        other
+            .deadline
+            .cmp(&self.deadline)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+impl PartialOrd for DelayedTask {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Single persistent timer thread backing delayed `XTaskQueueSubmitCallback`
+/// calls, replacing per-call OS thread spawns.
+struct DelayScheduler {
+    heap: Mutex<BinaryHeap<DelayedTask>>,
+    wake: Condvar,
+    next_seq: AtomicU64,
+}
+
+impl DelayScheduler {
+    fn new() -> Arc<Self> {
+        let sched = Arc::new(Self {
+            heap: Mutex::new(BinaryHeap::new()),
+            wake: Condvar::new(),
+            next_seq: AtomicU64::new(0),
+        });
+        let worker = sched.clone();
+        std::thread::spawn(move || {
+            larp_tracy::thread_name("xasync: delay timer");
+            super::placement::title_thread();
+            loop {
+                let due = {
+                    let mut heap = lock(&worker.heap);
+                    loop {
+                        let Some(next) = heap.peek() else {
+                            heap = worker.wake.wait(heap).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        };
+                        let now = Instant::now();
+                        if next.deadline <= now {
+                            break heap.pop();
+                        }
+                        let wait = next.deadline.saturating_duration_since(now);
+                        let (g, _) = worker
+                            .wake
+                            .wait_timeout(heap, wait)
+                            .unwrap_or_else(|e| e.into_inner());
+                        heap = g;
+                    }
+                };
+                if let Some(item) = due {
+                    // Deliver outside the heap lock so Immediate ports or monitor
+                    // callbacks can submit new delayed work without deadlocking.
+                    item.queue.deliver(item.port, item.task);
+                }
+            }
+        });
+        sched
+    }
+
+    fn schedule(&self, delay_ms: u32, queue: Arc<Queue>, port: u32, task: Task) {
+        let deadline = Instant::now() + Duration::from_millis(delay_ms.into());
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let notify = {
+            let mut heap = lock(&self.heap);
+            let is_earliest = heap
+                .peek()
+                .map_or(true, |top| (deadline, seq) < (top.deadline, top.seq));
+            heap.push(DelayedTask {
+                deadline,
+                seq,
+                queue,
+                port,
+                task,
+            });
+            is_earliest
+        };
+        if notify {
+            self.wake.notify_one();
+        }
+    }
+}
+
+static DELAY_SCHEDULER: LazyLock<Arc<DelayScheduler>> = LazyLock::new(DelayScheduler::new);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1031,3 +1139,34 @@ static VTABLE: Methods<31> = Methods([
     m_check_thread as *const (),       // 0xe8
     missing::<30> as *const (),        // 0xf0
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "system" fn record_order(ctx: *mut c_void, _canceled: bool) {
+        // SAFETY: test passes a pointer to `(Arc<Mutex<Vec<u32>>>, u32)` boxed via `Box::into_raw`.
+        let payload = unsafe { Box::from_raw(ctx.cast::<(Arc<Mutex<Vec<u32>>>, u32)>()) };
+        lock(&payload.0).push(payload.1);
+    }
+
+    #[test]
+    fn delayed_callbacks_deliver_in_deadline_order_on_shared_timer() {
+        let q = Queue::new([Port::new(Mode::Manual), Port::new(Mode::Manual)]);
+        let order = Arc::new(Mutex::new(Vec::<u32>::new()));
+
+        let ctx_late = Box::into_raw(Box::new((order.clone(), 2u32))).cast::<c_void>();
+        let ctx_early = Box::into_raw(Box::new((order.clone(), 1u32))).cast::<c_void>();
+
+        assert_eq!(q.submit(WORK, 45, Task::new(ctx_late, record_order)), S_OK);
+        assert_eq!(q.submit(WORK, 10, Task::new(ctx_early, record_order)), S_OK);
+
+        // Wait for both tasks on the manual work port.
+        let first = q.ports[WORK as usize].take(500, || false).expect("first delayed task");
+        first.run(false);
+        let second = q.ports[WORK as usize].take(500, || false).expect("second delayed task");
+        second.run(false);
+
+        assert_eq!(*lock(&order), vec![1, 2]);
+    }
+}
