@@ -432,31 +432,47 @@ impl Stream {
         }
         // SAFETY: the title's input in its connection memory.
         let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-        let frames: Vec<f32> = match &mut self.decoder {
+        let unconverted_before = converter.input.len() / channels;
+        let added_frames = match &mut self.decoder {
             Some(decoder) => {
-                let mut pcm = vec![0f32; MAX_FRAMES * channels];
-                let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, &mut pcm) else {
+                let mut decode_err = false;
+                let mut count = 0usize;
+                with_pcm_scratch(MAX_FRAMES * channels, |pcm| {
+                    let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, pcm) else {
+                        decode_err = true;
+                        return;
+                    };
+                    let first = (command.first_frame as usize).min(decoded);
+                    count = (decoded - first).min(command.frame_count as usize);
+                    converter
+                        .input
+                        .extend_from_slice(&pcm[first * channels..(first + count) * channels]);
+                });
+                if decode_err {
                     result.error = BAD_PACKET;
                     return;
-                };
-                let first = (command.first_frame as usize).min(decoded);
-                let count = (decoded - first).min(command.frame_count as usize);
-                pcm[first * channels..(first + count) * channels].to_vec()
+                }
+                count
             }
             None => {
-                let samples: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-                let count = samples.len() / channels;
+                let raw_chunks = bytes.as_chunks::<4>().0;
+                let count = raw_chunks.len() / channels;
+                converter.input.reserve(count * channels);
                 if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
-                    (0..count).flat_map(|i| [samples[i], samples[count + i]]).collect()
+                    for i in 0..count {
+                        converter.input.push(f32::from_le_bytes(raw_chunks[i]));
+                        converter.input.push(f32::from_le_bytes(raw_chunks[count + i]));
+                    }
                 } else {
-                    samples[..count * channels].to_vec()
+                    for chunk_bytes in &raw_chunks[..count * channels] {
+                        converter.input.push(f32::from_le_bytes(*chunk_bytes));
+                    }
                 }
+                count
             }
         };
-        let unconverted_before = converter.input.len() / channels;
-        converter.input.extend_from_slice(&frames);
         let used = converter.run(command.target_pitch, command.pitch_ramp);
-        let used_here = used.min(unconverted_before + frames.len() / channels);
+        let used_here = used.min(unconverted_before + added_frames);
 
         let chunk = connection.chunk;
         let deinterleaved = connection.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
@@ -466,20 +482,30 @@ impl Stream {
         // Room: a deinterleaved output has its second channel at `chunk`.
         let room = output_length as usize / 4;
         give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
-        let out: Vec<f32> = converter.output.drain(..give * channels).collect();
-        // SAFETY: inside the title's output buffer of `output_length` bytes
-        // (checked against `room` above), written as bytes: it need not be
-        // aligned.
-        let write = |at: usize, v: f32| unsafe { output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
-        for i in 0..give {
+        let give_samples = give * channels;
+        if give_samples > 0 {
             if deinterleaved {
-                write(i, out[2 * i]);
-                write(chunk + i, out[2 * i + 1]);
+                // SAFETY: inside the title's output buffer of `output_length` bytes
+                // (checked against `room` above), written as bytes: it need not be aligned.
+                let write = |at: usize, v: f32| unsafe {
+                    output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes())
+                };
+                for i in 0..give {
+                    write(i, converter.output[2 * i]);
+                    write(chunk + i, converter.output[2 * i + 1]);
+                }
             } else {
-                for c in 0..channels {
-                    write(i * channels + c, out[i * channels + c]);
+                // SAFETY: `output` is non-null and holds at least `give_samples * 4 <= output_length` bytes.
+                let dst = unsafe { std::slice::from_raw_parts_mut(output, give_samples * 4) };
+                let (head, tail) = converter.output.as_slices();
+                let first_n = head.len().min(give_samples);
+                write_f32_le_bytes(&mut dst[..first_n * 4], &head[..first_n]);
+                let rem = give_samples - first_n;
+                if rem > 0 {
+                    write_f32_le_bytes(&mut dst[first_n * 4..], &tail[..rem]);
                 }
             }
+            converter.output.drain(..give_samples);
         }
         let left = converter.output.len() / channels;
         result.frames = give as u32;
@@ -595,6 +621,51 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
     }
 }
 
+/// Reusable per-thread float PCM scratch buffer to avoid heap allocation on
+/// every decoded audio packet. Capped to keep per-thread memory bounded.
+const MAX_SCRATCH_SAMPLES: usize = MAX_FRAMES * 8;
+
+thread_local! {
+    static APU_PCM_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_pcm_scratch<R>(len: usize, f: impl FnOnce(&mut [f32]) -> R) -> R {
+    APU_PCM_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < len {
+            buf.resize(len, 0.0);
+        }
+        let ret = f(&mut buf[..len]);
+        if buf.capacity() > MAX_SCRATCH_SAMPLES {
+            buf.clear();
+            buf.shrink_to(MAX_SCRATCH_SAMPLES);
+        }
+        ret
+    })
+}
+
+/// Copies float PCM samples into a raw byte slice in little-endian order
+/// without requiring 4-byte alignment on `dst`.
+#[inline]
+fn write_f32_le_bytes(dst: &mut [u8], src: &[f32]) {
+    debug_assert_eq!(dst.len(), std::mem::size_of_val(src));
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `src` is a valid slice of `f32` (no padding bytes) and on
+        // little-endian hosts its byte representation is identical to `to_le_bytes`.
+        let src_bytes = unsafe {
+            std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), std::mem::size_of_val(src))
+        };
+        dst.copy_from_slice(src_bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (slot, &sample) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+            *slot = sample.to_le_bytes();
+        }
+    }
+}
+
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
@@ -610,40 +681,39 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
-        Ok(n) => n,
-        Err(_) => {
-            result.error = BAD_PACKET;
-            return;
-        }
-    };
-    let first = (command.first_frame as usize).min(decoded);
-    let frames = (decoded - first)
-        .min(command.frame_count as usize)
-        .min(output_length as usize / (4 * channels));
-    let kept = &pcm[first * channels..(first + frames) * channels];
-    let bytes = frames * channels * 4;
-    if bytes > 0 {
-        // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;
-        // writing raw bytes avoids requiring 4-byte alignment on the title's `*mut u8`.
-        let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
-        if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
-            let (left, right) = out.split_at_mut(frames * 4);
-            let (left, _) = left.as_chunks_mut::<4>();
-            let (right, _) = right.as_chunks_mut::<4>();
-            for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
-                left[i] = frame[0].to_le_bytes();
-                right[i] = frame[1].to_le_bytes();
+    with_pcm_scratch(MAX_FRAMES * channels, |pcm| {
+        let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
+            Ok(n) => n,
+            Err(_) => {
+                result.error = BAD_PACKET;
+                return;
             }
-        } else {
-            for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(kept) {
-                *dst = sample.to_le_bytes();
+        };
+        let first = (command.first_frame as usize).min(decoded);
+        let frames = (decoded - first)
+            .min(command.frame_count as usize)
+            .min(output_length as usize / (4 * channels));
+        let kept = &pcm[first * channels..(first + frames) * channels];
+        let bytes = frames * channels * 4;
+        if bytes > 0 {
+            // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;
+            // writing raw bytes avoids requiring 4-byte alignment on the title's `*mut u8`.
+            let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
+            if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
+                let (left, right) = out.split_at_mut(frames * 4);
+                let (left, _) = left.as_chunks_mut::<4>();
+                let (right, _) = right.as_chunks_mut::<4>();
+                for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
+                    left[i] = frame[0].to_le_bytes();
+                    right[i] = frame[1].to_le_bytes();
+                }
+            } else {
+                write_f32_le_bytes(out, kept);
             }
         }
-    }
-    result.frames = frames as u32;
-    result.output_length = bytes as u32;
+        result.frames = frames as u32;
+        result.output_length = bytes as u32;
+    });
 }
 
 pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuResult) -> HRESULT {
