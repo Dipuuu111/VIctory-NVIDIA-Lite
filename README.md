@@ -30,6 +30,13 @@ Key optimizations included in `fb2b63fc`:
 - **Coalesced `drain_held`, batched descriptor releases & 2-thread lander (`ba3c8e18`, `71f71949`, `284c3e4c`)**: Coalesces consecutive ready held runs in `VecDeque`, drops leases unlocked, batches dynamic descriptor releases, and parallelizes landing across 2 worker threads.
 - **Recommended raw-native env tuning** (from isolated A/B runs): `LARP_GUARD_HOT=30`, `LARP_PIPELINE_WAIT_MS=4`, `LARP_SUBRENDER_WORKERS=6` (keeps async compute off to avoid `Release`/`SmallSend` lock contention).
 
+## Windows-Native HLE Rework (`b5347aeb` ? Phase 5)
+Replaces console-style allocation, threading, and locking overhead across hot HLE shims with native Windows / zero-alloc Rust primitives (verified with 78/78 `larp-hle` unit tests and a 12-minute Series S 1080p native soak: `32.3 FPS` median, `1.9 ms` CPU prep, `0` crashes, `79.5C` max):
+- **DirectStorage native I/O (`e20147f1`, `dstorage.rs`)**: Hints `FILE_FLAG_RANDOM_ACCESS` on `CreateFileW` handles to curb Windows Cache Manager read-ahead bloat on 16 GB RAM hosts, streams uncompressed reads directly into layer-owned mip buffers with zero intermediate copy, and reuses bounded 4 MiB per-worker thread-local scratch pools.
+- **Zero-alloc Rust audio pipeline (`0becd02e`, `apu.rs`)**: Reuses a bounded thread-local `APU_PCM_SCRATCH` buffer across Opus/PCM decode and sample-rate conversion, streams directly from `VecDeque::as_slices()`, and uses bulk little-endian `copy_from_slice` writes.
+- **Shared Windows timer scheduler (`d856e095`, `xasync.rs`)**: Replaces per-call OS thread spawns for delayed `XTaskQueueSubmitCallback` work with a single persistent `BinaryHeap` + `Condvar` timer thread and skips monitor `Vec` cloning when no monitors are registered.
+- **Lock-free-read virtual drive table (`b5347aeb`, `files.rs`)**: Replaces the global `Mutex` on mounted virtual drives with a Windows `SRWLOCK`-backed `RwLock` and pre-sized single-allocation path translation.
+
 ## Credits
 - **CNF (`larp` v1.1.0)** for the event-driven memory, streaming pager, texture/mip lifecycle, and shader-replacement architecture.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (GPL-3.0-or-later).
