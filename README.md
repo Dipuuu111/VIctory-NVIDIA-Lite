@@ -12,6 +12,23 @@ A modified compatibility layer for running an Xbox Series title natively on Wind
   - Added environment variable overrides and promoted high-impact sharpness/clarity controls into the main **F10 Picture** menu: `scaling_mode` (`LARP_SCALING_MODE=1/1` for true 100% native internal resolution), `motion_blur` (`LARP_MOTION_BLUR=off`), `vrs_enabled` (`LARP_VRS=off`), `manual_mip_bias` (`LARP_MIP_BIAS=-0.5`), `max_tex_upgrades_per_frame` (`LARP_TEX_UPGRADES=20`), `lod_scale` (`LARP_LOD_SCALE`), and `tex_lod_scale_global` (`LARP_TEX_LOD_SCALE`).
 - **Adaptive Series X stream budget (`run.rs`)**: On hosts with `<= 20 GB` physical RAM, automatically applies a percentage-based stream budget (~22% of total RAM, rounded down to 100 MiB, min 2000 MiB) when `--stream-budget` is not explicitly passed, allowing Series X to boot cleanly on 16 GB RAM / 8 GB VRAM systems.
 - **Older `MSVCP140` allocator shim fix (`crates/larp-gpu/build.rs`, Darner `13cabf97`)**: Compiles `D3D12MemAlloc.cpp` / `shim.cpp` with `_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR` to prevent first-lock crashes when a game folder ships `MSVCP140` 14.29.
+- **Stage profiler & env-var choice parsing (`df0772ef`)**: Fixes `Target::Field` text choice parsing in environment variables and adds opt-in `LARP_SUBMIT_PROFILE=1` per-stage submit timing.
+
+## Performance Gains (`fb2b63fc` — Phase 4 GPU/CPU Submit Stack)
+Measured on an **RTX 5060 Laptop GPU (8 GB VRAM) / 16 GB RAM / 16-thread Zen 4** at **1920x1080 native (`1/1` scaling, upscaler off, frame generation off)** in a 12-minute Series S soak:
+
+| Metric | `larp` v1.1.0 Baseline | `VIctory-NVIDIA-Lite` (`fb2b63fc`) | Change |
+|---|---:|---:|---|
+| **Median Raw FPS** | 21.3–23.3 FPS | **33.4 FPS** (29.8 ms p50 / 33.3 ms p95 / 35.7 ms p99) | **+43% to +57%** |
+| **CPU Frame Prep** | 10.4–10.8 ms | **1.4 ms** | **~7.5x faster** |
+| **Peak VRAM** | ~6.5–6.9 GiB | **6,712 MiB** (81.8C) | Fits 8 GB VRAM cap |
+
+Key optimizations included in `fb2b63fc`:
+- **Direct `GPU_UPLOAD` (ReBAR) placement (`027165f6`, `2a6d480b`, `a484c04d`)**: Places fed graphics heaps, uploaded buffer objects, and non-readback taken buffers directly in `D3D12_HEAP_TYPE_GPU_UPLOAD` for zero-staging CPU-to-VRAM writes, cutting prep from `4.9 ms` down to `1.6 ms`.
+- **Single-queue `Touch::of` fast path (`a484c04d`)**: Skips redundant cross-queue touch tracking when operating on a single queue.
+- **Fast watermark `slotfree::send` & reaper-offloaded `HostList` clear/recycle (`fb2b63fc`)**: Moves command-list cleanup off the hot submit path, trimming prep further to `1.4 ms`.
+- **Coalesced `drain_held`, batched descriptor releases & 2-thread lander (`ba3c8e18`, `71f71949`, `284c3e4c`)**: Coalesces consecutive ready held runs in `VecDeque`, drops leases unlocked, batches dynamic descriptor releases, and parallelizes landing across 2 worker threads.
+- **Recommended raw-native env tuning** (from isolated A/B runs): `LARP_GUARD_HOT=30`, `LARP_PIPELINE_WAIT_MS=4`, `LARP_SUBRENDER_WORKERS=6` (keeps async compute off to avoid `Release`/`SmallSend` lock contention).
 
 ## Credits
 - **CNF (`larp` v1.1.0)** for the event-driven memory, streaming pager, texture/mip lifecycle, and shader-replacement architecture.
