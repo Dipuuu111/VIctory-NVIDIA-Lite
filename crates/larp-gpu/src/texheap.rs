@@ -45,7 +45,14 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        small_block: u64,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
+    fn larp_d3d12ma_tighter(heaps: *mut c_void, on: i32);
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -61,9 +68,79 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
+/// The default size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
+
+/// Reduced pool block size for constrained VRAM GPUs (32 MiB main, 8 MiB small 4 KiB pool).
+const BLOCK_COMPACT: u64 = 32 << 20;
+const SMALL_BLOCK_COMPACT: u64 = 8 << 20;
+
+/// Dedicated VRAM threshold below which `LARP_TEX_PACK=auto` enables compact packing (8.5 GiB).
+const AUTO_PACK_VRAM_CEILING: u64 = (8 << 30) + (512 << 20);
+
+/// `LARP_TEX_PACK`: controls D3D12MA texture pool block sizing and placement strategy to
+/// reclaim stranded VRAM holes on constrained-VRAM GPUs:
+/// - `off` / `0`: 64 MiB blocks, balanced strategy.
+/// - `blocks`: 32 MiB main blocks + 8 MiB small-texture blocks, balanced strategy.
+/// - `tighter`: 64 MiB blocks, `STRATEGY_MIN_MEMORY` (best-fit smallest gap).
+/// - `both`: 32 MiB main + 8 MiB small blocks + `STRATEGY_MIN_MEMORY`.
+/// - `auto` (default when unset): `both` on <= 8.5 GiB dedicated VRAM GPUs, `off` otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pack {
+    Off,
+    Blocks,
+    Tighter,
+    Both,
+}
+
+impl Pack {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Blocks => "blocks",
+            Self::Tighter => "tighter",
+            Self::Both => "both",
+        }
+    }
+
+    const fn use_compact_blocks(self) -> bool {
+        matches!(self, Self::Blocks | Self::Both)
+    }
+
+    const fn use_tighter(self) -> bool {
+        matches!(self, Self::Tighter | Self::Both)
+    }
+}
+
+static RESOLVED_PACK: OnceLock<Pack> = OnceLock::new();
+
+fn resolve_pack_from_env(dedicated_vram: Option<u64>) -> Pack {
+    let raw = std::env::var("LARP_TEX_PACK").unwrap_or_default();
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "0" | "false" => Pack::Off,
+        "blocks" => Pack::Blocks,
+        "tighter" => Pack::Tighter,
+        "both" => Pack::Both,
+        "" | "auto" => {
+            if dedicated_vram.is_some_and(|v| v > 0 && v <= AUTO_PACK_VRAM_CEILING) {
+                Pack::Both
+            } else {
+                Pack::Off
+            }
+        }
+        _ => Pack::Off,
+    }
+}
+
+pub(crate) fn pack() -> Pack {
+    *RESOLVED_PACK.get().unwrap_or(&Pack::Off)
+}
+
+/// The active main pool block size (64 MiB default, or 32 MiB with compact packing).
+pub(crate) fn block() -> u64 {
+    if pack().use_compact_blocks() { BLOCK_COMPACT } else { BLOCK }
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -84,17 +161,34 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                 (|| -> windows::core::Result<Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+                    let dedicated_vram = adapter.GetDesc().ok().map(|d| d.DedicatedVideoMemory as u64);
+                    let chosen = *RESOLVED_PACK.get_or_init(|| resolve_pack_from_env(dedicated_vram));
+                    let main_block = if chosen.use_compact_blocks() { BLOCK_COMPACT } else { BLOCK };
+                    let small_block = if chosen.use_compact_blocks() { SMALL_BLOCK_COMPACT } else { BLOCK };
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(
+                        host.device.as_raw(),
+                        adapter.as_raw(),
+                        main_block,
+                        small_block,
+                        &mut allocator,
+                    )
+                    .ok()?;
+                    larp_d3d12ma_tighter(allocator, i32::from(chosen.use_tighter()));
                     Ok(Allocator(allocator))
                 })()
             };
             match made {
                 Ok(allocator) => {
+                    let chosen = pack();
+                    let small_mb = if chosen.use_compact_blocks() { SMALL_BLOCK_COMPACT >> 20 } else { BLOCK >> 20 };
                     tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        "placed textures: D3D12MA pools pack={} ({} MB main / {} MB small-4k, min_memory={}), \
+                         a heap made while the card's budget allows",
+                        chosen.label(),
+                        block() >> 20,
+                        small_mb,
+                        chosen.use_tighter()
                     );
                     Some(allocator)
                 }
@@ -120,7 +214,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
