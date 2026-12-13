@@ -704,10 +704,9 @@ fn pooled(n: usize) -> Vec<u8> {
         .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
         .min_by_key(|(_, v)| v.capacity())
         .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
-    };
+    let reused = fit.map(|i| pool.swap_remove(i));
+    drop(pool);
+    let mut v = reused.unwrap_or_else(|| Vec::with_capacity(n));
     v.clear();
     v
 }
@@ -791,7 +790,7 @@ type Job = Box<dyn FnOnce() + Send>;
 /// Threads kept for [`wide`]: what they are to do, a batch to each call
 /// of it, and the word that there is something.
 struct Workers {
-    jobs: Mutex<Vec<WideBatch>>,
+    jobs: Mutex<std::collections::VecDeque<WideBatch>>,
     more: std::sync::Condvar,
 }
 
@@ -827,10 +826,12 @@ pub(crate) fn wide_stats() -> [u64; 7] {
 }
 
 /// The next job: the first batch's; empty batches are let go.
-fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
-    let pick = batches.iter().position(|b| !b.jobs.is_empty())?;
-    let job = batches[pick].jobs.pop_front();
-    batches.retain(|b| !b.jobs.is_empty());
+fn next_job(batches: &mut std::collections::VecDeque<WideBatch>) -> Option<Job> {
+    let batch = batches.front_mut()?;
+    let job = batch.jobs.pop_front();
+    if batch.jobs.is_empty() {
+        batches.pop_front();
+    }
     job
 }
 
@@ -838,7 +839,7 @@ fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let workers = WORKERS.get_or_init(|| Workers {
-        jobs: Mutex::new(Vec::new()),
+        jobs: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
@@ -884,7 +885,6 @@ fn wide(jobs: Vec<Job>) {
     let workers = workers();
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     {
-        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let jobs = jobs
             .into_iter()
             .map(|job| {
@@ -894,19 +894,21 @@ fn wide(jobs: Vec<Job>) {
                     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
                     *n -= 1;
                     if *n == 0 {
-                        left.1.notify_all();
+                        drop(n);
+                        left.1.notify_one();
                     }
                 }) as Job
             })
             .collect();
-        queue.push(WideBatch { id, jobs });
+        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        queue.push_back(WideBatch { id, jobs });
     }
     workers.more.notify_all();
     loop {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
             // Whatever is at the head of the line.
-            let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
+            let foreign = queue.front().is_some_and(|batch| batch.id != id);
             let job = next_job(&mut queue);
             if foreign && job.is_some() {
                 WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
@@ -1265,6 +1267,83 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was just verified at runtime.
+        return unsafe { changed_runs_avx2(now, was) };
+    }
+    changed_runs_scalar(now, was)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
+    };
+
+    let n = now.len().min(was.len());
+    // Each set bit marks a differing byte; XOR adjacent bits to locate run edges.
+    let mut runs = Vec::new();
+    let mut start = None;
+    let mut i = 0;
+    while i + 32 <= n {
+        // Fast-forward 128-byte uniform stretches without decoding per-vector masks.
+        while i % 128 == 0 && i + 128 <= n {
+            // SAFETY: all four 32-byte unaligned loads lie within [0, n).
+            let uniform = unsafe {
+                let eq = |offset: usize| {
+                    let a = _mm256_loadu_si256(now.as_ptr().add(i + offset).cast::<__m256i>());
+                    let b = _mm256_loadu_si256(was.as_ptr().add(i + offset).cast::<__m256i>());
+                    _mm256_cmpeq_epi8(a, b)
+                };
+                let (a, b, c, d) = (eq(0), eq(32), eq(64), eq(96));
+                if start.is_none() {
+                    _mm256_movemask_epi8(_mm256_and_si256(_mm256_and_si256(a, b), _mm256_and_si256(c, d))) == -1
+                } else {
+                    _mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, d))) == 0
+                }
+            };
+            if !uniform {
+                break;
+            }
+            i += 128;
+        }
+        if i + 32 > n {
+            break;
+        }
+        // SAFETY: both slices contain the full 32-byte unaligned window.
+        let diff = unsafe {
+            let a = _mm256_loadu_si256(now.as_ptr().add(i).cast::<__m256i>());
+            let b = _mm256_loadu_si256(was.as_ptr().add(i).cast::<__m256i>());
+            !_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+        };
+        let mut edges = diff ^ ((diff << 1) | u32::from(start.is_some()));
+        while edges != 0 {
+            let at = i + edges.trailing_zeros() as usize;
+            if let Some(first) = start.take() {
+                runs.push((first, at - first));
+            } else {
+                start = Some(at);
+            }
+            edges &= edges - 1;
+        }
+        i += 32;
+    }
+    for at in i..n {
+        if now[at] != was[at] {
+            start.get_or_insert(at);
+        } else if let Some(first) = start.take() {
+            runs.push((first, at - first));
+        }
+    }
+    if let Some(first) = start {
+        runs.push((first, n - first));
+    }
+    runs
+}
+
+fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
