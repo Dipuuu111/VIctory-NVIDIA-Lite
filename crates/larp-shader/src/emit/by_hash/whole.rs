@@ -222,5 +222,9 @@
     // the transmission target was black in blocks of 8 x 4 tiles on
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
-    (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // Its second form, each host wave as a wave of its own (`Rule::LocalWaves`), still lost
+    // tiles on a 32-lane host: the tiles the two tiled programs never wrote lay on this
+    // program's group grid. As two console lanes to a host thread, one reservation covers the
+    // whole group and none is lost.
+    (0x1aa2_47ed_3653_b616, Rule::LanePairs),
 ]
