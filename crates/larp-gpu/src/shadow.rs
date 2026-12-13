@@ -4452,6 +4452,13 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             if old.is_some() {
                 crate::descriptor::stage::changed(key.0, entry.end);
             }
+            // Register in CARDED before publishing so concurrent dirty writes are never missed.
+            // Adapted from LarpCity (#5561, GPL-3.0).
+            if copy.card.is_some() {
+                let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+                carded.retain(|weak| weak.strong_count() > 0);
+                carded.push(Arc::downgrade(&copy));
+            }
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
@@ -4461,9 +4468,6 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             if let Some(old) = old {
                 crate::host::retire(old);
-            }
-            if copy.card.is_some() {
-                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
             }
             note_small(&copy);
             return Some(copy);
