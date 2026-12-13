@@ -200,14 +200,15 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// earlier parts (cut at its value writes and waits), then its current
 /// one. For a submission that runs them at once, which takes only lists
 /// without waits.
-pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
-    if this.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the title passes one of our lists, closed: nothing records
-    // into it.
-    let list = unsafe { &*this.cast::<List>() };
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+pub(crate) fn host_lists_of<'a>(this: This) -> impl Iterator<Item = &'a crate::host::HostList> {
+    let list = (!this.is_null()).then(|| {
+        // SAFETY: the title passes one of our lists, closed: nothing records
+        // into it.
+        unsafe { &*this.cast::<List>() }
+    });
+    let earlier = list.map_or(&[][..], |l| &l.earlier).iter().map(|p| &p.host);
+    let host = list.and_then(|l| l.host.as_ref());
+    earlier.chain(host)
 }
 
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
@@ -289,7 +290,8 @@ static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mute
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> crate::draw::State {
-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
+    let popped = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    popped.unwrap_or_default()
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
@@ -325,7 +327,43 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// what they held is let go, as before, and the host lists are given back
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
+enum RanSet {
+    Inline(u64),
+    Bits(Vec<u64>),
+}
+
+impl RanSet {
+    fn new(count: usize, ran: &[usize]) -> Self {
+        if count <= 64 {
+            let mut bits = 0u64;
+            for &i in ran {
+                if i < count {
+                    bits |= 1u64 << i;
+                }
+            }
+            Self::Inline(bits)
+        } else {
+            let mut bits = vec![0u64; count.div_ceil(64)];
+            for &i in ran {
+                if i < count {
+                    bits[i >> 6] |= 1u64 << (i & 63);
+                }
+            }
+            Self::Bits(bits)
+        }
+    }
+
+    #[inline]
+    fn contains(&self, i: usize) -> bool {
+        match self {
+            Self::Inline(bits) => i < 64 && (*bits & (1u64 << i)) != 0,
+            Self::Bits(bits) => (bits[i >> 6] & (1u64 << (i & 63))) != 0,
+        }
+    }
+}
+
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let ran_set = RanSet::new(lists.len(), ran);
     if crate::perf_flags::opt_list_reuse() {
         let fast_clear = crate::perf_flags::opt_fast_host_clear();
         let mut states = Vec::with_capacity(lists.len());
@@ -345,7 +383,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 let _t = crate::submitzones::sub(crate::submitzones::Place::LandUploads);
                 drop(_uploads);
             }
-            if !ran.contains(&i) {
+            if !ran_set.contains(i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 if fast_clear {
@@ -419,7 +457,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         drop(_uploads);
-        if !ran.contains(&i) {
+        if !ran_set.contains(i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
@@ -753,16 +791,25 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<Detached> = Vec::new();
-    // The lists taken, with the places of their host lists in `taken`.
-    let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
-    let mut order = Vec::new();
+    let mut taken: Vec<Detached> = Vec::with_capacity(lists.len());
+    let mut order = Vec::with_capacity(lists.len());
+    // The lists taken, with the contiguous range of their host lists in `taken`.
+    let use_map = lists.len() > 32;
+    let mut seen_vec: Vec<(This, std::ops::Range<usize>)> =
+        if use_map { Vec::new() } else { Vec::with_capacity(lists.len()) };
+    let mut seen_map: std::collections::HashMap<usize, std::ops::Range<usize>> =
+        if use_map { std::collections::HashMap::with_capacity(lists.len()) } else { std::collections::HashMap::new() };
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some((_, places)) = seen.iter().find(|(t, _)| *t == this) {
-            order.extend_from_slice(places);
+        let existing = if use_map {
+            seen_map.get(&(this as usize)).cloned()
+        } else {
+            seen_vec.iter().find(|(t, _)| *t == this).map(|(_, r)| r.clone())
+        };
+        if let Some(places) = existing {
+            order.extend(places);
             continue;
         }
         let Some(fresh) = spare_list() else {
@@ -779,23 +826,26 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
-        let mut places = Vec::with_capacity(earlier.len() + 1);
+        let start = taken.len();
         for part in earlier {
-            places.push(taken.len());
             taken.push(Detached {
                 host: part.host,
                 _uploads: Vec::new(),
                 _state: None,
             });
         }
-        places.push(taken.len());
         taken.push(Detached {
             host,
             _uploads: uploads,
             _state: Some(state),
         });
-        order.extend_from_slice(&places);
-        seen.push((this, places));
+        let places = start..taken.len();
+        order.extend(places.clone());
+        if use_map {
+            seen_map.insert(this as usize, places);
+        } else {
+            seen_vec.push((this, places));
+        }
     }
     (taken, order)
 }
