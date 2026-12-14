@@ -45,6 +45,13 @@
     0x03e3e26783a5799b, // CS_RayBudgeting_Cull_RayBinning (without early-outs; 3 branches left out)
     0xd2b169b82f67ec5b, // CS_RayPrePass_Alpha (without skips, scalars followed; 20 branches left out)
     0x7168dd781ca7efb9, // CS_RayPrePass_Opaque_SSR (without skips; 54 branches left out)
+    // The tiled shadow programs that took lane pairs (`Rule::LanePairs`) before: there each
+    // host thread ran two console lanes, and the wave-wide values these programs steer their
+    // filtering by ("every lane's three weights are 1.0", "every lane holds the first lane's
+    // value", the wave's least and greatest depth ratio, "some lane's sample is below 0") came
+    // out tile by tile in dark blocks on foliage, fences and clothes, on an RTX 4080 under
+    // Proton. The stripped form keeps the 64 console lanes of a wave together and leaves them
+    // out of the skips; with it the blocks are gone (seen in game, 2026-12-05).
     0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC (without skips, scalars followed; 316 branches left out)
     0xab5455fc6abb804f, // CS_ShadowRenderTiledCascadesAlpha (without skips, scalars followed; 163 branches left out)
     0x191ecaed66eea3b1, // CS_ShadowRenderTiledCascades (without skips, scalars followed; 161 branches left out)
