@@ -852,13 +852,30 @@ fn queue(p: &Arc<Pending>) {
     }
 }
 
+/// Opt-in (`LARP_LAZY_PIPELINES=1`, off by default): skip boot-time
+/// pre-queuing of all ~60k+ pipelines and compile only pipelines actually
+/// requested by draws/dispatches on first use (blobs are still cached to disk).
+fn lazy_pipelines() -> bool {
+    static LAZY: OnceLock<bool> = OnceLock::new();
+    *LAZY.get_or_init(|| {
+        let on = std::env::var_os("LARP_LAZY_PIPELINES").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("pipelines: lazy on-demand compilation enabled (LARP_LAZY_PIPELINES=1)");
+        }
+        on
+    })
+}
+
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
-    static LISTED: std::sync::Once = std::sync::Once::new();
-    LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    if lazy_pipelines() {
+        return p;
+    }
+    static LISTED: std::sync::Once = std::sync::Once::new();
+    LISTED.call_once(listed);
     queue(&p);
     p
 }
