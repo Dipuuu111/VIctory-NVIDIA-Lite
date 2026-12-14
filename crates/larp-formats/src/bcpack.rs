@@ -37,6 +37,8 @@ const ROUND_BYTES: usize = 8;
 /// The tables larp ships with (see [`Tables::parse`]).
 const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 
+mod bc7_fast;
+
 /// What decides this decoder's output: its source and its tables. The
 /// storage module's store of decoded results is valid only for the decoder
 /// that filled it, and is emptied when either changes.
@@ -108,6 +110,7 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    packed_bc7: std::sync::OnceLock<bc7_fast::Packed>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -274,6 +277,7 @@ impl Tables {
             bc5,
             bc6,
             bc7,
+            packed_bc7: std::sync::OnceLock::new(),
         })
     }
 }
@@ -319,6 +323,7 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
         5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
         6 => bc6(records, out, &t.bc6),
+        _ if bc7_fast::on() => bc7_fast::blocks(records, out, t),
         _ => bc7(records, out, t),
     }
 }
