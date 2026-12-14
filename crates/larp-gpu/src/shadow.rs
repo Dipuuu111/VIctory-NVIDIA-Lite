@@ -225,8 +225,20 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// the first room's walls were drawn in every run.
 const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
-/// counted: a copy shaders write takes its size twice).
+/// counted: a copy shaders write takes its size twice), on 10 GB+ cards.
 const CARD_MOST: u64 = 1024 << 20;
+
+/// Scales [`CARD_MOST`] by the live card budget so `Pool::Copies` cannot hog
+/// 780-1024 MiB of permanent dedicated VRAM on 6-8 GB GPUs.
+fn card_most_for_budget(budget: u64) -> u64 {
+    if budget == 0 || budget > (8704 << 20) {
+        CARD_MOST
+    } else if budget <= (6144 << 20) {
+        256 << 20
+    } else {
+        512 << 20
+    }
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -264,7 +276,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let least = CARD_LEAST;
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -272,8 +284,9 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    let most = card_most_for_budget(crate::cardmem::figures().map_or(0, |f| f.budget));
     // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
+    // (`crate::cardmem::may_place`), and `most` ([`card_most_for_budget`]) at most.
     if !crate::cardmem::may_place(size) {
         return None;
     }
