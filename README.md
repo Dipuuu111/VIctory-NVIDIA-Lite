@@ -1,4 +1,4 @@
-# The project has been paused for a few more weeks i had some updates lined up with di give marginal improvements but could release because of other personal work, i will try to give more updates and try to resume the project in the second week of january, when most of my personal work will be almost done. Sorry and Thankyou
+# The project has been paused for a few more weeks i had some updates lined up which gave marginal improvements but couldn't release because of my personal work, i will try to give more updates and try to resume the project in the second week of january, when most of my personal work will be almost done. Sorry and Thankyou
 
 
 # VIctory-NVIDIA-Lite (CNF / `larp` v1.1.0 Engine Merge)
